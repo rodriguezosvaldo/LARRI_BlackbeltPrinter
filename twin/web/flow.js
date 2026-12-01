@@ -12,7 +12,7 @@ const SPEED = 260; // packet speed, px per (simulated) second
 
 const CATS = {
   status: { name: "Printer status & messages", color: "var(--c-status)" },
-  gcode: { name: "Print file (G-code)", color: "var(--c-gcode)" },
+  gcode: { name: "G-code (print file, commands)", color: "var(--c-gcode)" },
   alert: { name: "Alerts", color: "var(--c-alert)" },
   logs: { name: "Logs & history", color: "var(--c-logs)" },
   weight: { name: "Spool weight", color: "var(--c-weight)" },
@@ -70,6 +70,11 @@ for (const p of [2, 1]) {
     label: "messages · 0.5 s", ...lab(230, 200, "start"), pts: pts([220, 368], [220, 122]),
     title: "Printer messages",
     detail: "New Duet messages (e.g. pause reason). Saved on the PC and added to the “Print Paused” alert." });
+  addFlow({ id: `${k}-esp-gcode`, a: esp, b: duet, kind: "push", cat: "gcode", period: null,
+    when: "on a filament pause", label: "recovery G-code", ...lab(270, 250, "start"),
+    pts: pts([260, 368], [260, 122]),
+    title: "Filament recovery",
+    detail: "Only when the filament monitor paused the print for too little movement (seen in the status poll, set by filament-error.g): retract 100 mm, extrude 110 mm, resume. At most 2 attempts in a row; starts again after a success or a manual resume." });
   addFlow({ id: `${k}-cells-esp`, a: cells, b: esp, kind: "push", cat: "weight", period: 2,
     label: "weight · 2 s", ...lab(210, 495, "start"), pts: pts([200, 553], [200, 432]),
     title: "Spool weight",
@@ -146,6 +151,14 @@ const STORIES = [
     { text: "Next poll: state = paused.", flows: ["p1-esp-model"] },
     { text: "Sends “Print Paused” with the message as reason, and PAUSE to the job log.",
       flows: ["p1-esp-ntfy", "ntfy-phone", "p1-esp-log", "log-files"] },
+  ] },
+  { title: "Filament recovery", steps: [
+    { text: "Filament monitor: too little movement → filament-error.g saves why and pauses.", flows: [] },
+    { text: "Next poll: new filament error + state = paused → “Filament Jam: Auto Recovery 1/2”.",
+      flows: ["p1-esp-model", "p1-esp-ntfy", "ntfy-phone"] },
+    { text: "ESP32 sends retract 100 mm, extrude 110 mm, resume (M24) to the Duet.", flows: ["p1-esp-gcode"] },
+    { text: "RECOVER in the job log; the print resumes. 100 mm later without a jam → RECOVERED (2 failures in a row → stays paused, “Fix Needed”).",
+      flows: ["p1-esp-log", "log-files"] },
   ] },
   { title: "Spool runs low", steps: [
     { text: "ESP32 reads the load cells every 2 s.", flows: ["p1-cells-esp", "p1-cells-esp"] },

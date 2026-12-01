@@ -99,6 +99,14 @@ HTTP object model (`/rr_model`) and its two load cells, and sends phone notifica
 - a spool that is being consumed has **less than 2 h of filament left** (once per spool,
   re-armed above 2.5 h, i.e. a new spool).
 
+If the print pauses because the filament monitor reports **too little movement**, the ESP32
+tries to recover it on its own: once the Duet is paused it sends a retract of 100 mm, an extrude
+of 110 mm (10 mm/s) and a resume (`M24`). At most 2 attempts in a row: if both fail the print
+stays paused ("Filament Jam: Fix Needed"). The count starts again once a recovery works (100 mm
+of filament printed without a new jam) or the print is resumed by hand, so later jams in the same
+print are recovered too. Needs `macros/load/<printer>/filament-error.g` copied to the Duet's
+`0:/sys/` (it records why the monitor stopped the print, which the Duet doesn't report otherwise).
+
 | Printer | Board (PlatformIO env) | Cell 1 DOUT / SCK | Cell 2 DOUT / SCK |
 |---------|------------------------|-------------------|-------------------|
 | P1 (.243) | ESP32-S3-WROOM-1 (`p1`) | GPIO 17 / 18 | GPIO 15 / 16 |

@@ -48,6 +48,16 @@ struct {
 size_t recentNext = 0;
 String pauseReason;  // state task only: replies shown with the last pause (job log)
 
+// Filament recovery (state task only, see checkFilamentRecovery)
+long prevFilamentErrors = -1;  // global.filamentErrorCount at the last poll, -1 = unknown
+bool jamPending = false;       // "too little movement" error seen, recovery not run yet
+uint32_t jamSeenMs = 0;        // millis() when jamPending was set
+int recoveryStreak = 0;        // attempts in a row without a success or a manual resume
+bool resumeByUs = false;       // the current pause will be left by our M24
+bool recoveryWatch = false;    // checking whether the last recovery worked
+bool watchHasBase = false;
+double watchBase = 0;          // job.rawExtrusion at the first printing poll after our resume
+
 // ============================ notify_once ============================
 SemaphoreHandle_t notifiedLock;
 std::vector<String> notified;
@@ -125,6 +135,29 @@ bool isStopped(const String& s) {
 bool isPaused(const String& s) { return s == "pausing" || s == "paused"; }
 
 String layerText() { return prevHasLayer ? String(prevLayer) : String("None"); }
+
+String urlEncode(const String& s) {
+  String out;
+  char buf[4];
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      snprintf(buf, sizeof(buf), "%%%02X", c);
+      out += buf;
+    }
+  }
+  return out;
+}
+
+// GET /rr_gcode?gcode=... (queued on the Duet's HTTP channel, runs line by line)
+bool sendGcode(const String& gcode) {
+  String body;
+  if (!httpGet("/rr_gcode?gcode=" + urlEncode(gcode), body, true)) return false;
+  Serial.printf("[gcode] %s: sent, reply %s\n", PRINTER_SLUG, body.c_str());
+  return true;
+}
 
 void saveLastReply(const String& reply) {
   xSemaphoreTake(stateLock, portMAX_DELAY);
@@ -288,6 +321,8 @@ void jobLogStart(const String& fileName, double duration, time_t now) {
   // p1_243_2026-10-11_<job>.log (the PC adds _2, _3... if the same job prints again that day)
   jobLog = JobLog();
   jobLog.active = true;
+  recoveryStreak = 0;
+  resumeByUs = recoveryWatch = false;
   jobLog.file = fileName;
   jobLog.start = now - (time_t)duration;
   String slug = PRINTER_SLUG;
@@ -460,6 +495,114 @@ void checkPartEdge(const String& status) {
          "high", "straight_ruler");
 }
 
+// Filament errors: sys/filament-error.g on the Duet (macros/load/<printer>/) counts them in
+// global.filamentErrorCount and saves the monitor status, then pauses with M25. A new
+// "tooLittleMovement" error sets jamPending (status checked by name or by its P code, 4).
+void checkFilamentError() {
+  JsonDocument filter;
+  filter["result"]["filamentErrorCount"] = true;
+  filter["result"]["filamentErrorStatus"] = true;
+  filter["result"]["filamentErrorCode"] = true;
+  JsonDocument doc;
+  if (!duetModel("global", "d99vno", doc, true, &filter)) return;
+  JsonVariantConst g = doc["result"];
+  long count = g["filamentErrorCount"] | 0L;  // 0 until the macro first runs
+  long prev = prevFilamentErrors;
+  prevFilamentErrors = count;
+  if (prev < 0 || count <= prev) return;  // first read after boot, no new error, Duet rebooted
+  String st = g["filamentErrorStatus"] | "";
+  long code = g["filamentErrorCode"] | -1L;
+  Serial.printf("[filament] %s: error #%ld %s (code %ld)\n", PRINTER_SLUG, count, st.c_str(), code);
+  if (st == "tooLittleMovement" || code == 4) {
+    jamPending = true;
+    jamSeenMs = millis();
+  }
+}
+
+// Recovery from a filament jam ("too little movement"): once the Duet is "paused" (pause.g done)
+// retract, extrude and resume. At most RECOVERY_MAX_ATTEMPTS in a row; the streak restarts when
+// a recovery works (RECOVERY_OK_MM extruded after our resume without a new jam) or when the
+// print is resumed by hand (someone fixed it), so every new jam in the job gets its attempts.
+void checkFilamentRecovery(const String& status) {
+  static bool wasPaused = false;  // own edge detection (a poll may also see "resuming" between)
+  if (!status.length()) return;  // Duet unreachable: keep everything for the next poll
+  bool leftPause = wasPaused && isPrinting(status);
+  if (isPaused(status)) wasPaused = true;
+  else if (isPrinting(status) || status == "idle") wasPaused = false;
+
+  // Pause left: by our M24 (recovery being checked) or by hand (fixed manually -> new streak)
+  if (leftPause) {
+    if (resumeByUs) {
+      resumeByUs = false;
+    } else if (recoveryStreak || recoveryWatch) {
+      Serial.printf("[filament] %s: resumed by hand, recovery streak reset\n", PRINTER_SLUG);
+      recoveryStreak = 0;
+      recoveryWatch = false;
+    }
+  }
+
+  // Did the last recovery work? Enough filament through the monitor without a new jam
+  if (recoveryWatch && isPrinting(status) && jobLog.hasSample) {
+    if (!watchHasBase) {
+      watchHasBase = true;
+      watchBase = jobLog.lastRaw;
+    } else if (jobLog.lastRaw - watchBase >= RECOVERY_OK_MM) {
+      recoveryWatch = false;
+      recoveryStreak = 0;
+      jobWrite("RECOVERED " + fmtDt(time(nullptr)) + "  printing normally again");
+      notify("Filament Recovery OK", String(PRINTER_SHORT) + "\nPrinting normally again", "low",
+             "white_check_mark");
+    }
+  }
+
+  if (!jamPending) return;
+  if (status != "paused") {
+    // The macro's M25 takes a moment: wait for "paused", but not forever
+    if ((isPrinting(status) || status == "pausing") && millis() - jamSeenMs < RECOVERY_WAIT_PAUSE_MS)
+      return;
+    jamPending = false;  // never paused, or left the pause some other way
+    return;
+  }
+  jamPending = false;
+  if (!jobLog.active) return;
+  if (recoveryStreak >= RECOVERY_MAX_ATTEMPTS) {
+    recoveryWatch = false;
+    jobWrite("RECOVER " + fmtDt(time(nullptr)) + "  not attempted: " +
+             String(RECOVERY_MAX_ATTEMPTS) + " attempts in a row failed");
+    notify("Filament Jam: Fix Needed",
+           String(PRINTER_SHORT) + "\nToo little filament movement again after " +
+               String(RECOVERY_MAX_ATTEMPTS) +
+               " recovery attempts. The print stays paused: fix it and resume.",
+           "urgent", "warning");
+    return;
+  }
+  recoveryStreak++;
+  char gcode[128];
+  int f = lround(RECOVERY_FEEDRATE_MM_S * 60);  // mm/min
+  snprintf(gcode, sizeof(gcode), "M83\nG1 E-%.0f F%d\nG1 E%.0f F%d\nM400\nM24",
+           RECOVERY_RETRACT_MM, f, RECOVERY_EXTRUDE_MM, f);
+  bool ok = sendGcode(gcode);
+  resumeByUs = ok;
+  recoveryWatch = ok;
+  watchHasBase = false;
+  char what[96];
+  snprintf(what, sizeof(what), "retract %.0f mm, extrude %.0f mm at %.0f mm/s, resume",
+           RECOVERY_RETRACT_MM, RECOVERY_EXTRUDE_MM, RECOVERY_FEEDRATE_MM_S);
+  String attempt = String(recoveryStreak) + "/" + String(RECOVERY_MAX_ATTEMPTS);
+  jobWrite("RECOVER " + fmtDt(time(nullptr)) + "  attempt " + attempt + ": " + what +
+           (ok ? "" : "  (FAILED: Duet did not accept the G-code)"));
+  if (ok)
+    notify("Filament Jam: Auto Recovery",
+           String(PRINTER_SHORT) + "\nToo little filament movement\nAttempt " + attempt + ": " +
+               what,
+           "high", "wrench");
+  else
+    notify("Filament Recovery Failed",
+           String(PRINTER_SHORT) + "\nAttempt " + attempt +
+               ": the Duet did not accept the G-code, the print stays paused",
+           "urgent", "warning");
+}
+
 // Alert once per spool when the time left drops below FILAMENT_LOW_HOURS
 void checkFilamentTime() {
   if (!cellsOk() || !spoolReady() || !timeValid()) return;
@@ -500,6 +643,8 @@ void stateTask(void*) {
       checkLayer();
       String status = checkStateStatus();
       checkJobLog(status);
+      checkFilamentError();
+      checkFilamentRecovery(status);
       checkPartEdge(status);
       checkFilamentTime();
     }

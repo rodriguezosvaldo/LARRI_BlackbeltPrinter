@@ -1,0 +1,22 @@
+recovery por tooLittleMovement (rama filament-sensor-stuck, implementado, falta):
+  - subir macros/load/<243|188>/filament-error.g a 0:/sys/ de cada Duet (desde DWC); sin ella no hay recovery (las pausas siguen como ahora)
+  - probar en una impresion de prueba: M98 P"filament-error.g" D0 P4 desde DWC -> debe pausar, ntfy "Filament Jam: Auto Recovery 1/2", retract/extrude/resume, y tras 100 mm "Filament Recovery OK"
+  - confirmar en un atasco real que param.P = 4 para tooLittleMovement y que global.filamentErrorStatus queda "tooLittleMovement" (ver M118 en logs/replies_*.jsonl)
+  - flash ESP32s
+  - mergear con main
+
+twin sin peticiones de estado a la Duet: que el twin saque todo de la ESP32 (menos carga y conexiones a la Duet, una sola fuente de verdad). La latencia (hasta ~20 s) no es problema.
+  - firmware: agregar al filtro de `job` filePosition, size, timesLeft, build.objects, lastModified; sacar job.layer de `job` (quitar la peticion aparte); leer move.axes Z en cada poll de 10 s (no solo imprimiendo desde la capa 1)
+  - /api/spools: ampliar el bloque `printer` con esos datos (job, z) + `printer.last_seen` y la hora actual de la ESP32 (unix) para calcular la antiguedad con el reloj de la ESP32
+  - twin: quitar poll_duet; leer todo de /api/spools cada 10 s (ESP_POLL_S 5 -> 10); si la antiguedad > ~30 s mostrar "sin datos de la Duet desde hh:mm" en vez del estado viejo; aceptar el formato viejo de /api/spools durante la transicion
+  - la descarga del G-code (rr_download) sigue directo a la Duet, una vez por impresion
+  - watchdog/backup: sin state[key].online, cuando la ESP32 no responde 2 min hacer una consulta puntual a la Duet antes de arrancar el backup; mientras el backup corre, usar su estado (status/job/layer) para que el twin siga mostrando la impresora
+  - actualizar flow.js (NODES/FLOWS/STORIES), README (diagrama) y CLAUDE.md; flash ESP32s
+
+aviso ntfy "Duet Unreachable" en la ESP32 (printer.cpp): hoy si la Duet no responde solo se pone shared.online = false, sin ntfy (si se apaga o pierde la red imprimiendo no llega nada).
+  - si la Duet no responde ~1 min seguido (varios polls de 10 s fallidos en checkStateStatus) -> notifyOnce("duet_unreachable", ...), urgent
+  - SOLO si habia algo en curso: ultimo estado conocido processing/simulating/pausing/paused/resuming o job activo (job.file.fileName no nulo). Pausada tambien cuenta (apagarla pierde la impresion)
+  - si el ultimo estado era idle sin job (termino y la apagamos para mantenimiento) -> sin ntfy, solo online = false en el dashboard y log por serial
+  - cuando vuelve a responder -> clearProblem + "Duet Back Online" (con el estado actual) SOLO si antes se envio el Unreachable (prenderla tras mantenimiento no avisa)
+  - caso borde aceptado: si se apaga en los primeros segundos tras terminar, antes de que el poll de 10 s vea idle, puede llegar el aviso
+  - mismo aviso en backup_monitor.py para mantenerlo en sync; actualizar README/CLAUDE.md/flow.js; flash ESP32s

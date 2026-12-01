@@ -118,3 +118,16 @@ const double FILAMENT_DIAMETER = 1.75;    // mm - for volumetric rate in the job
 // only checked from job.layer ≥ 1 (before that Z is still the previous print's).
 const double PRINTER_FRONT_MM = 800;      // nozzle line -> front edge of the belt
 const double PART_EDGE_WARN_MM = 10;      // warn this much before the part reaches the edge
+// Filament recovery: when the filament monitor reports "too little movement" (sys/filament-error.g
+// on the Duet counts it in global.filamentErrorCount and pauses), once the state is "paused" the
+// ESP32 sends (rr_gcode) a retract of RECOVERY_RETRACT_MM, an extrude of RECOVERY_EXTRUDE_MM
+// (both at RECOVERY_FEEDRATE_MM_S) and M24 (resume). At most RECOVERY_MAX_ATTEMPTS in a row: the
+// count restarts when RECOVERY_OK_MM of filament (job.rawExtrusion) went through after our resume
+// without a new jam (it worked) or when the print is resumed by hand (fixed manually).
+const double RECOVERY_RETRACT_MM = 100;
+const double RECOVERY_EXTRUDE_MM = 110;
+const double RECOVERY_FEEDRATE_MM_S = 10;
+const int RECOVERY_MAX_ATTEMPTS = 2;
+// The monitor checks every 10 mm (M591 E10), so a failed recovery jams again well before this
+const double RECOVERY_OK_MM = 100;
+const uint32_t RECOVERY_WAIT_PAUSE_MS = 60000;  // jam seen but no "paused" within this: drop it

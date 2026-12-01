@@ -70,7 +70,7 @@ slow/offline PC or ntfy never delays polling or the web page.
   `checkStateStatus`, print start/end from `checkJobLog`; the replies from the last `REQUEST_STATE_MS` + 5 s
   are added to the "Print Paused" ntfy and the job-log `PAUSE` line as the reason), and every
   10 s `checkLayer`
-  → `checkStateStatus` → `checkJobLog` → `checkPartEdge` → `checkFilamentTime`. All Duet reads go through
+  → `checkStateStatus` → `checkJobLog` → `checkFilamentError` → `checkFilamentRecovery` → `checkPartEdge` → `checkFilamentTime`. All Duet reads go through
   `duetModel()` = `GET {PRINTER_URL}/rr_model?key=...` (ArduinoJson, with a filter for `job`).
   See the [Object Model docs](https://github.com/Duet3D/RepRapFirmware/wiki/Object-Model-Documentation)
   and `isPrinting`/`isStopped` for the state vocabulary.
@@ -84,6 +84,21 @@ slow/offline PC or ntfy never delays polling or the web page.
     and maps `key` (base + start unix) to it. Extruded length = sum of positive
     `job.rawExtrusion` deltas. A new job also sends the "Print Started" ntfy, skipped on the
     first job read after boot (`jobPolled`) so a print already running isn't announced.
+  - **Filament recovery** (the only commands the ESP32 sends to the Duet). RRF 3.5 handles a
+    filament-monitor error as an event: if `sys/filament-error.g` exists it runs it *instead of*
+    its default message + pause. Ours (`macros/load/<printer>/filament-error.g`) sets
+    `global.filamentErrorStatus` (monitor status), `global.filamentErrorCode` (`param.P`, 4 =
+    tooLittleMovement) and increments `global.filamentErrorCount`, M118 + `M25`. The Duet's own
+    "Printing paused at ..." is a log-only message (eventlog), never in `rr_reply`, so replies
+    can't tell why it paused. `checkFilamentError` (each 10 s poll, `rr_model?key=global`) sets
+    `jamPending` when the count rises with tooLittleMovement; `checkFilamentRecovery`, once the
+    state is `paused` (waits up to `RECOVERY_WAIT_PAUSE_MS`), sends `M83` / `G1 E-100 F600` /
+    `G1 E110 F600` / `M400` / `M24` through `GET /rr_gcode` (`sendGcode`), `RECOVER` job-log line,
+    "Filament Jam: Auto Recovery" ntfy. `recoveryStreak` = attempts in a row, max
+    `RECOVERY_MAX_ATTEMPTS` (2, then "Filament Jam: Fix Needed" and it stays paused); reset to 0
+    when `RECOVERY_OK_MM` of `job.rawExtrusion` went by after our resume (`RECOVERED` line,
+    "Filament Recovery OK"), when the pause is left without our M24 (`resumeByUs` false = fixed by
+    hand) and at job start. Constants `RECOVERY_*` in `config.h`.
   - `checkPartEdge`: while printing and from `job.layer` ≥ 1 (during the start G-code Z still
     holds the previous print's position until its `G92 Z0`), reads belt Z (`move.axes` Z `machinePosition`, ≈ 0 at the
     start by `G92 Z0`) and, once per job, notifies "Part Reaching Edge" (+ `EDGE` job-log line)
