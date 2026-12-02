@@ -23,7 +23,10 @@ struct {
   bool hasLayer = false;
   long layer = 0;
   String file;  // "" = no job
-  uint32_t lastSeen = 0;
+  uint32_t lastSeen = 0;  // unix time of the last state.status answer
+  JsonDocument job;       // last filtered `job` (readJob), for the twin; null = never read
+  bool hasZ = false;
+  double z = 0;           // belt Z (move.axes Z machinePosition)
 } shared;
 
 // ====================== Previous state (edge detection) ======================
@@ -36,6 +39,9 @@ bool jobPolled = false;  // false until the first job read: no "Print Started" f
 
 bool prevHasLayer = false;
 long prevLayer = 0;
+String prevFile;  // job.file.fileName of the last job read ("" = no job)
+bool hasBeltZ = false;
+double beltZ = 0;
 
 // Last Duet replies (written by the reply task, read by the state task on a pause to say why,
 // e.g. "Printing paused at ... due to filament error"), under stateLock
@@ -178,13 +184,64 @@ void checkReply() {
   hasPrevSeqs = true;
 }
 
-void checkLayer() {
-  JsonDocument doc;
-  prevHasLayer = duetModel("job.layer", "d99nfo", doc) && doc["result"].is<long>();
-  prevLayer = prevHasLayer ? doc["result"].as<long>() : 0;
+// One `job` read per poll, used by the layer, the job log and the twin (via /api/spools).
+// doc["result"] = the filtered job; false = no answer (prevFile and shared.job keep the last one).
+bool readJob(JsonDocument& doc) {
+  JsonDocument filter;
+  JsonObject f = filter["result"].to<JsonObject>();
+  f["file"]["fileName"] = true;
+  f["file"]["filament"] = true;
+  f["file"]["size"] = true;
+  f["file"]["lastModified"] = true;
+  f["filePosition"] = true;
+  f["duration"] = true;
+  f["layer"] = true;
+  f["rawExtrusion"] = true;
+  f["timesLeft"]["filament"] = true;
+  f["build"]["objects"][0]["name"] = true;
+  f["lastDuration"] = true;
+  f["lastFileCancelled"] = true;
+  f["lastFileAborted"] = true;
+  if (!duetModel("job", "d99vno", doc, true, &filter) || !doc["result"].is<JsonObject>()) {
+    prevHasLayer = false;  // same as the old separate job.layer request failing
+    prevLayer = 0;
+    return false;
+  }
+  JsonVariantConst job = doc["result"];
+  prevHasLayer = job["layer"].is<long>();
+  prevLayer = prevHasLayer ? job["layer"].as<long>() : 0;
+  const char* fn = job["file"]["fileName"];
+  prevFile = fn ? fn : "";
   xSemaphoreTake(stateLock, portMAX_DELAY);
   shared.hasLayer = prevHasLayer;
   shared.layer = prevLayer;
+  shared.file = prevFile;
+  shared.job.set(job);
+  xSemaphoreGive(stateLock);
+  return true;
+}
+
+// Belt Z (move.axes Z machinePosition), every poll: the twin's belt position and checkPartEdge
+void readBeltZ() {
+  JsonDocument filter;
+  filter["result"][0]["letter"] = true;
+  filter["result"][0]["machinePosition"] = true;
+  JsonDocument doc;
+  hasBeltZ = false;
+  if (duetModel("move.axes", "d99vno", doc, true, &filter)) {
+    for (JsonVariantConst a : doc["result"].as<JsonArrayConst>()) {
+      const char* letter = a["letter"];
+      if (letter && !strcmp(letter, "Z") && a["machinePosition"].is<double>()) {
+        beltZ = a["machinePosition"].as<double>();
+        hasBeltZ = true;
+        break;
+      }
+    }
+  }
+  if (!hasBeltZ) return;  // keep the last value for the twin
+  xSemaphoreTake(stateLock, portMAX_DELAY);
+  shared.hasZ = true;
+  shared.z = beltZ;
   xSemaphoreGive(stateLock);
 }
 
@@ -370,30 +427,14 @@ void jobLogEnd(JsonVariantConst job, time_t now) {
 }
 
 // One log per print: START, every PAUSE/RESUME, END. A job = job.file.fileName not null.
-void checkJobLog(const String& status) {
-  if (!status.length() || !timeValid()) return;
-  JsonDocument filter;
-  JsonObject f = filter["result"].to<JsonObject>();
-  f["file"]["fileName"] = true;
-  f["file"]["filament"] = true;
-  f["duration"] = true;
-  f["rawExtrusion"] = true;
-  f["lastDuration"] = true;
-  f["lastFileCancelled"] = true;
-  f["lastFileAborted"] = true;
-  JsonDocument doc;
-  if (!duetModel("job", "d99vno", doc, true, &filter)) return;
-  JsonVariantConst job = doc["result"];
-  if (job.isNull()) return;
+// job = this poll's readJob() result (null if it failed).
+void checkJobLog(const String& status, JsonVariantConst job) {
+  if (!status.length() || !timeValid() || job.isNull()) return;
   time_t now = time(nullptr);
   const char* fn = job["file"]["fileName"];
   String fileName = fn ? fn : "";
 
   if (jobLog.active && (!fn || fileName != jobLog.file)) jobLogEnd(job, now);
-
-  xSemaphoreTake(stateLock, portMAX_DELAY);
-  shared.file = fileName;
-  xSemaphoreGive(stateLock);
 
   bool firstPoll = !jobPolled;
   jobPolled = true;
@@ -427,24 +468,9 @@ void checkJobLog(const String& status) {
 void checkPartEdge(const String& status) {
   if (!jobLog.active || jobLog.edgeWarned || !isPrinting(status)) return;
   // Not before the first layer: during the start G-code (heating, G28) the belt Z still holds the
-  // previous print's end position until G92 Z0 (prevLayer is fresh: checkLayer runs first)
-  if (!prevHasLayer || prevLayer < 1) return;
-  JsonDocument filter;
-  filter["result"][0]["letter"] = true;
-  filter["result"][0]["machinePosition"] = true;
-  JsonDocument doc;
-  if (!duetModel("move.axes", "d99vno", doc, true, &filter)) return;
-  bool found = false;
-  double z = 0;
-  for (JsonVariantConst a : doc["result"].as<JsonArrayConst>()) {
-    const char* letter = a["letter"];
-    if (letter && !strcmp(letter, "Z") && a["machinePosition"].is<double>()) {
-      z = a["machinePosition"].as<double>();
-      found = true;
-      break;
-    }
-  }
-  if (!found) return;
+  // previous print's end position until G92 Z0 (prevLayer and beltZ are from this poll)
+  if (!prevHasLayer || prevLayer < 1 || !hasBeltZ) return;
+  const double z = beltZ;
   bool firstRead = !jobLog.edgeChecked;
   jobLog.edgeChecked = true;
   if (z < PRINTER_FRONT_MM - PART_EDGE_WARN_MM) return;
@@ -486,6 +512,48 @@ void checkFilamentTime() {
   }
 }
 
+// "Duet Unreachable" when the Duet stops answering while something was going on (switched off
+// or lost the network mid-print / while paused); "Duet Back Online" only after that alert.
+// ok = this poll's state.status answered.
+void checkDuetReachable(bool ok) {
+  static int fails = 0;           // failed polls in a row
+  static uint32_t failSince = 0;  // millis() of the first one
+  static bool sent = false;       // "Duet Unreachable" sent for this outage
+  static bool logged = false;     // outage without an alert logged
+  const String problem = "duet_unreachable";
+  if (ok) {
+    if (sent) {
+      clearProblem(problem);
+      notify("Duet Back Online",
+             String(PRINTER_SHORT) + "\nAnswering again after " +
+                 fmtDuration((millis() - failSince) / 1000.0) + "\nState: " + prevStatus +
+                 (prevFile.length() ? "\nJob: " + jobFileName(prevFile) : String("\nNo job")),
+             "high", "white_check_mark");
+    }
+    fails = 0;
+    sent = logged = false;
+    return;
+  }
+  if (!fails++) failSince = millis();
+  if (sent || fails < DUET_DOWN_POLLS || millis() - failSince < DUET_DOWN_MS) return;
+  // Last known state (prevStatus / prevFile keep the last answered values)
+  bool busy = isPrinting(prevStatus) || isPaused(prevStatus) || prevStatus == "resuming" ||
+              prevFile.length();
+  if (!busy) {
+    if (!logged)
+      Serial.printf("[duet] %s unreachable, last state %s without a job: no alert\n", PRINTER_SLUG,
+                    prevStatus.length() ? prevStatus.c_str() : "unknown");
+    logged = true;
+    return;
+  }
+  sent = notifyOnce(problem, "Duet Unreachable",
+                    String(PRINTER_SHORT) + "\nNo answer from the Duet for " +
+                        fmtDuration((millis() - failSince) / 1000.0) +
+                        " (switched off or network down)\nLast state: " + prevStatus +
+                        (prevFile.length() ? "\nJob: " + jobFileName(prevFile) : String()),
+                    "urgent", "rotating_light,electric_plug");
+}
+
 // ============================ Tasks ============================
 void replyTask(void*) {
   for (;;) {
@@ -497,9 +565,12 @@ void replyTask(void*) {
 void stateTask(void*) {
   for (;;) {
     if (WiFi.isConnected()) {
-      checkLayer();
+      JsonDocument job;
+      bool jobOk = readJob(job);  // first: the pause alert shows this poll's layer
       String status = checkStateStatus();
-      checkJobLog(status);
+      checkDuetReachable(status.length() > 0);
+      if (status.length()) readBeltZ();
+      checkJobLog(status, jobOk ? job["result"].as<JsonVariantConst>() : JsonVariantConst());
       checkPartEdge(status);
       checkFilamentTime();
     }
@@ -524,5 +595,9 @@ void printerStatusJson(JsonObject out) {
   if (shared.hasLayer) out["layer"] = shared.layer; else out["layer"] = nullptr;
   if (shared.file.length()) out["file"] = shared.file; else out["file"] = nullptr;
   if (shared.lastSeen) out["last_seen"] = shared.lastSeen; else out["last_seen"] = nullptr;
+  // For the twin: its own clock (age = now - last_seen), raw job fields and belt Z
+  if (timeValid()) out["now"] = (uint32_t)time(nullptr); else out["now"] = nullptr;
+  if (shared.hasZ) out["z"] = shared.z; else out["z"] = nullptr;
+  out["job"] = shared.job.as<JsonVariantConst>();
   xSemaphoreGive(stateLock);
 }

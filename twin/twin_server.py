@@ -2,17 +2,20 @@
 
     python twin/twin_server.py     -> http://localhost:5053 (TWIN_PORT to change it)
 
-Polls each Duet (rr_model) and each ESP32 (/api/spools) and serves twin/web/:
+Polls each ESP32's /api/spools (spools and the Duet state the ESP32 already reads: status, job,
+belt Z) and serves twin/web/. It doesn't poll the Duets: one source of truth, less load on them.
     GET /api/state           both printers: job, % done, Z, spools, piece status
     GET /api/piece/<p1|p2>   the current job's piece (outer-wall toolpath from the G-code, see gcode.py)
     GET /models/<file>       STL files from twin/models/ (shown instead of the toolpath when one matches)
 
 The G-code of a new job is downloaded once from the Duet (rr_download, ~2 min for 30 MB) and the
-reduced piece is cached in twin/cache/. Nothing is ever sent to the printers besides these GETs.
+reduced piece is cached in twin/cache/. Nothing is ever sent to the printers besides GETs.
 
-ESP32 watchdog: when an ESP32's /api/spools hasn't answered for backup_monitor.ESP_DOWN_S while
-its Duet does, the twin sends "ESP32 Offline" to that printer's ntfy topic and runs
-backup_monitor.Monitor (the printer alerts) until the ESP32 answers again (TWIN_BACKUP=0: off).
+ESP32 watchdog: when an ESP32's /api/spools hasn't answered for backup_monitor.ESP_DOWN_S, the
+twin asks that Duet once (and again every DUET_CHECK_S while it doesn't answer); if it answers,
+the twin sends "ESP32 Offline" to that printer's ntfy topic and runs backup_monitor.Monitor (the
+printer alerts) until the ESP32 answers again, showing the printer from the monitor's Duet reads
+meanwhile (TWIN_BACKUP=0: off).
 """
 
 import csv
@@ -49,8 +52,9 @@ PRINTERS = {
         "esp": os.getenv("TWIN_P2_ESP", "http://192.168.1.187"),  # = P2_IP in calibration.py
     },
 }
-DUET_POLL_S = 2  # the ESP32 also polls the Duet: don't go much lower
-ESP_POLL_S = 5
+ESP_POLL_S = 10  # = the ESP32's Duet poll (REQUEST_STATE_MS): data is up to ~20 s old
+STALE_S = 30     # Duet data older than this (ESP32 clock): "no data from the Duet since ..."
+DUET_CHECK_S = 60  # watchdog: one Duet request per this while the ESP32 is down
 PIECE_RETRY_S = 60
 BACKUP_ENABLED = os.getenv("TWIN_BACKUP", "1") != "0"
 
@@ -149,7 +153,7 @@ def duet_model(base: str, key: str):
     return get_json(f"{base}/rr_model?key={key}&flags=d99vno")["result"]
 
 
-# ============================ Duet polling ============================
+# ============================ Duet state ============================
 def job_view(job: dict) -> dict | None:
     f = job.get("file") or {}
     path = f.get("fileName")
@@ -182,28 +186,29 @@ def job_view(job: dict) -> dict | None:
     }
 
 
-def poll_duet(key: str) -> None:
-    base = PRINTERS[key]["duet"]
-    while True:
-        upd: dict = {}
-        try:
-            upd["status"] = duet_model(base, "state.status")
-            upd["job"] = job_view(duet_model(base, "job"))
-            axes = duet_model(base, "move.axes")
-            upd["z"] = next((a.get("machinePosition") for a in axes if a.get("letter") == "Z"), None)
-            upd["online"], upd["error"] = True, None
-            upd["last_seen"] = time.time()
-        except (OSError, ValueError, KeyError, TypeError) as e:
-            upd = {"online": False, "error": str(e)}
-        with lock:
-            state[key].update(upd)
-            job = state[key].get("job") if state[key]["online"] else None
-        if upd.get("online"):
-            try:
-                update_piece(key, job)
-            except Exception as e:  # never let one bad poll stop this printer's thread
-                print(f"[{key}] update_piece error: {e!r}")
-        time.sleep(DUET_POLL_S)
+def duet_view(pr: dict) -> dict:
+    """State update from the `printer` block of an ESP32's /api/spools."""
+    if "job" in pr:
+        raw_job, z = pr.get("job") or {}, pr.get("z")
+    else:  # firmware from before the twin fields: no progress, sizes or belt Z
+        raw_job, z = {"file": {"fileName": pr.get("file")}, "layer": pr.get("layer")}, None
+    last_seen = pr.get("last_seen")
+    # Age on the ESP32's clock (old firmware has no "now": the PC's, both from NTP)
+    age = (pr.get("now") or time.time()) - last_seen if last_seen else None
+    fresh = age is not None and age <= STALE_S
+    return {"online": fresh, "status": pr.get("status"), "job": job_view(raw_job), "z": z,
+            "last_seen": time.time() - age if age is not None else None,
+            "error": None if fresh else "the ESP32 has no recent Duet data"}
+
+
+def backup_view(mon) -> dict:
+    """State update from the backup monitor's own Duet reads (while the ESP32 is down)."""
+    snap = mon.snapshot()
+    fresh = snap["online"]
+    return {"online": fresh, "status": snap["status"], "job": job_view(snap["job"] or {}),
+            "z": snap["z"], "last_seen": snap["last_seen"],
+            "error": None if fresh else "ESP32 offline, backup monitor starting"
+            if snap["last_seen"] is None else "ESP32 offline and the Duet doesn't answer the PC"}
 
 
 def poll_esp(key: str) -> None:
@@ -221,12 +226,27 @@ def poll_esp(key: str) -> None:
                 c["config_updated"] = track_cell(key, name, c)
             upd = {"spools": cells, "spools_online": bool(p.get("online")),
                    "spools_error": p.get("error")}
+            upd.update(duet_view(p.get("printer") or {}))
+            answered = True
         except (OSError, ValueError, KeyError, TypeError) as e:
             upd = {"spools_online": False, "spools_error": str(e)}
+            answered = False
+        if BACKUP_ENABLED:
+            watch.update(key, answered)
+        if not answered:
+            mon = backups.get(key)
+            if mon:
+                upd.update(backup_view(mon))
+            else:  # keep the last values; the page shows "no data from the Duet since ..."
+                upd.update(online=False, error="ESP32 not answering")
         with lock:
             state[key].update(upd)
-        if BACKUP_ENABLED:
-            watch.update(key, "spools" in upd)  # answered (spools_online = HX711 state)
+            job = state[key].get("job") if state[key]["online"] else None
+        if upd.get("online"):
+            try:
+                update_piece(key, job)
+            except Exception as e:  # never let one bad poll stop this printer's thread
+                print(f"[{key}] update_piece error: {e!r}")
         time.sleep(ESP_POLL_S)
 
 
@@ -237,6 +257,7 @@ class Watchdog:
     def __init__(self) -> None:
         self.last_ok: dict = {}    # key -> time.monotonic() of the last answer (or of the start)
         self.ok_in_row: dict = {}  # key -> answers in a row
+        self.next_check: dict = {}  # key -> time.monotonic() of the next Duet request
         self.disabled = False      # no ntfy topic: logged once
 
     def update(self, key: str, answered: bool) -> None:
@@ -252,12 +273,18 @@ class Watchdog:
         down = now - self.last_ok[key]
         if key in backups or self.disabled or down < backup.ESP_DOWN_S:
             return
-        with lock:
-            duet_online = state[key].get("online")
-            status = state[key].get("status")
-            job = state[key].get("job")
-        if not duet_online:
-            return  # Duet unreachable too: printer off or the PC's network is down
+        if now < self.next_check.get(key, 0):
+            return
+        self.next_check[key] = now + DUET_CHECK_S
+        # The twin doesn't poll the Duets: one request to tell "ESP32 down" from "printer off"
+        base = PRINTERS[key]["duet"]
+        try:
+            status = duet_model(base, "state.status")
+            job = job_view(duet_model(base, "job"))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"[watchdog] {key}: ESP32 and Duet not answering ({e}), checking again "
+                  f"in {DUET_CHECK_S} s")
+            return  # printer off or the PC's network is down
         self.start(key, down, status, job)
 
     def start(self, key: str, down: float, status, job) -> None:
@@ -445,9 +472,8 @@ def main() -> None:
     load_cell_log()
     for key, cfg in PRINTERS.items():
         state[key] = {"key": key, "label": cfg["label"], "esp": cfg["esp"],
-                      "online": False, "error": "not polled yet",
+                      "online": False, "error": "not polled yet", "last_seen": None,
                       "spools_online": False, "backup": False, "piece": {"status": "none"}}
-        threading.Thread(target=poll_duet, args=(key,), daemon=True).start()
         threading.Thread(target=poll_esp, args=(key,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Twin on http://localhost:{PORT}")

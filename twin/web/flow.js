@@ -2,7 +2,7 @@
 // Hand-placed SVG (viewBox 1200x750): Printer 2 on the left, Printer 1 on the right (like the
 // Twin), the PC in the middle. Dots move along each line in the direction the data travels;
 // a hollow ring going the other way is a question (a request). Timings come from the code:
-// config.h (REQUEST_*_MS, READ_INTERVAL_MS), pclog.cpp, twin_server.py (DUET_POLL_S, ESP_POLL_S).
+// config.h (REQUEST_*_MS, READ_INTERVAL_MS), pclog.cpp, twin_server.py (ESP_POLL_S, DUET_CHECK_S).
 "use strict";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -55,7 +55,7 @@ for (const p of [2, 1]) {
   const duet = `${k}-duet`, esp = `${k}-esp`, cells = `${k}-cells`;
 
   addNode(duet, mx(200), 90, "board", "var(--muted)", `Printer ${p} · Duet 3`, IPS[p],
-    "Printer control board. Only answers requests (ESP32, Twin); never sends data on its own.");
+    "Printer control board. Only answers requests (its ESP32; the Twin only for the G-code); never sends data on its own.");
   addNode(esp, mx(200), 400, "esp", "var(--accent)", `ESP32 · Printer ${p}`, `bb-p${p}.local`,
     `Monitors its printer: polls the Duet, reads the load cells, sends alerts and logs. Works
      without the PC. Dashboard: <b>bb-p${p}.local</b>.`);
@@ -65,7 +65,7 @@ for (const p of [2, 1]) {
   addFlow({ id: `${k}-esp-model`, a: esp, b: duet, kind: "pull", cat: "status", period: 10,
     label: "status · 10 s", ...lab(170, 200, "end"), pts: pts([180, 368], [180, 122]),
     title: "Printer status",
-    detail: "State (printing / paused / idle), file, layer, filament used, belt position. Source of all alerts and job logs." });
+    detail: "State (printing / paused / idle), job (file, layer, progress, time left), belt position. Source of all alerts and job logs, and of the Twin's printer view." });
   addFlow({ id: `${k}-esp-reply`, a: esp, b: duet, kind: "pull", cat: "status", period: 0.5,
     label: "messages · 0.5 s", ...lab(230, 200, "start"), pts: pts([220, 368], [220, 122]),
     title: "Printer messages",
@@ -78,7 +78,7 @@ for (const p of [2, 1]) {
     when: "on event", label: "alerts", ...lab(360, 530, "middle"),
     pts: pts([265, 432], [500, 585]),
     title: "Alerts",
-    detail: "Print started / paused / finished / stopped, part reaching edge, filament low." });
+    detail: "Print started / paused / finished / stopped, part reaching edge, filament low, Duet unreachable (only if it was printing, paused or had a job)." });
   addFlow({ id: `${k}-esp-log`, a: esp, b: "logsrv", kind: "push", cat: "logs", period: 60,
     when: "on event + every minute",
     label: "job log · weights", ...lab(400, 382, "middle"), pts: pts([300, 390], [500, 390]),
@@ -89,19 +89,20 @@ for (const p of [2, 1]) {
     pts: pts([300, 414], [500, 414]),
     title: "Weight history",
     detail: "Last 2 h of spool weights, so time left is accurate right after a restart." });
-  addFlow({ id: `${k}-twin-model`, a: "twin", b: duet, kind: "pull", cat: "status", period: 2,
-    label: "status · 2 s", ...lab(400, 72, "middle"), pts: pts([500, 80], [300, 80]),
-    title: "Printer status",
-    detail: "State, job progress and belt position, to update the 3D view." });
   addFlow({ id: `${k}-twin-gcode`, a: "twin", b: duet, kind: "pull", cat: "gcode", period: null,
-    when: "once per print", label: "G-code · new print", ...lab(400, 122, "middle"),
-    pts: pts([500, 104], [300, 104]),
+    when: "once per print", label: "G-code · new print", ...lab(400, 72, "middle"),
+    pts: pts([500, 80], [300, 80]),
     title: "G-code file",
-    detail: "Downloaded once per print to build the 3D part." });
-  addFlow({ id: `${k}-twin-spools`, a: "twin", b: esp, kind: "pull", cat: "weight", period: 5,
-    label: "spools · 5 s", ...lab(347, 282, "end"), pts: pts([520, 122], [270, 368]),
-    title: "Spool levels",
-    detail: "% left, feeding or not, time left, for the spools in the 3D view." });
+    detail: "Downloaded once per print to build the 3D part. The only time the Twin talks to the Duet, besides the watchdog check." });
+  addFlow({ id: `${k}-twin-check`, a: "twin", b: duet, kind: "pull", cat: "status", period: null,
+    when: "only while the ESP32 is down", label: "check · ESP32 down", ...lab(400, 122, "middle"),
+    pts: pts([500, 104], [300, 104]),
+    title: "Watchdog check",
+    detail: "If the ESP32 doesn't answer for 2 min, the Twin asks the Duet once (again every minute while it doesn't answer): if it answers, the printer is on and the Twin starts the backup alerts, which then poll this Duet like the ESP32 does." });
+  addFlow({ id: `${k}-twin-spools`, a: "twin", b: esp, kind: "pull", cat: "status", period: 10,
+    label: "status & spools · 10 s", ...lab(347, 282, "end"), pts: pts([520, 122], [270, 368]),
+    title: "Printer status & spool levels",
+    detail: "Everything the Twin shows: the Duet state the ESP32 already polled (status, job, layer, progress, belt position; up to ~20 s old, “no data from the Duet” past 30 s) and the spools (% left, feeding or not, time left)." });
 }
 
 addFlow({ id: "twin-ntfy", a: "twin", b: "ntfy", kind: "push", cat: "alert", period: null,
@@ -143,7 +144,7 @@ const STORIES = [
     { text: "ESP32 polls the Duet and detects a new job.", flows: ["p1-esp-model"] },
     { text: "Sends “Print Started” → ntfy → phone.", flows: ["p1-esp-ntfy", "ntfy-phone"] },
     { text: "Sends START to the Log Server → new job log.", flows: ["p1-esp-log", "log-files"] },
-    { text: "Twin detects the job and downloads the G-code once.", flows: ["p1-twin-model", "p1-twin-gcode"] },
+    { text: "Twin sees the job in the ESP32's data and downloads the G-code once.", flows: ["p1-twin-spools", "p1-twin-gcode"] },
     { text: "Twin reads past print times to estimate the end.", flows: ["files-twin"] },
   ] },
   { title: "Print pauses", steps: [
@@ -176,11 +177,18 @@ const STORIES = [
     { text: "Duet polling resumes.", flows: ["p1-esp-model"] },
   ] },
   { title: "ESP32 goes offline", steps: [
-    { text: "Twin asks the ESP32 for its spools every 5 s: no answer for 2 min.", flows: ["p1-twin-spools"] },
-    { text: "The Duet still answers the Twin, so the printer is on.", flows: ["p1-twin-model"] },
+    { text: "Twin asks the ESP32 for its data every 10 s: no answer for 2 min.", flows: ["p1-twin-spools"] },
+    { text: "Twin asks the Duet once: it answers, so the printer is on.", flows: ["p1-twin-check"] },
     { text: "Twin sends “ESP32 Offline” and from now on the printer alerts.", flows: ["twin-ntfy", "ntfy-phone"] },
     { text: "ESP32 answers twice in a row → “ESP32 Back Online”, it sends the alerts again.",
       flows: ["p1-twin-spools", "twin-ntfy", "p1-esp-ntfy"] },
+  ] },
+  { title: "Duet goes offline", steps: [
+    { text: "ESP32 polls the Duet every 10 s: no answer.", flows: ["p1-esp-model"] },
+    { text: "Twin gets the ESP32's last Duet data: older than 30 s → “no data from the Duet since …”.", flows: ["p1-twin-spools"] },
+    { text: "1 min without answers while printing, paused or with a job → “Duet Unreachable” (idle without a job: no alert).",
+      flows: ["p1-esp-ntfy", "ntfy-phone"] },
+    { text: "The Duet answers again → “Duet Back Online” with its state.", flows: ["p1-esp-model", "p1-esp-ntfy", "ntfy-phone"] },
   ] },
 ];
 

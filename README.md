@@ -69,8 +69,8 @@ flowchart LR
   E e4@-->|"job log, messages,<br/>weights every minute"| LS
   LS e5@-.->|"history at start-up<br/>(ESP32 asks)"| E
   LS e6@-->|"saves"| LOGS
-  D e7@-->|"status every 2 s, G-code<br/>(Twin asks)"| TW
-  E e8@-->|"spools every 5 s<br/>(Twin asks)"| TW
+  D e7@-.->|"G-code once per print<br/>(Twin asks)"| TW
+  E e8@-->|"status & spools every 10 s<br/>(Twin asks)"| TW
   LOGS e9@-.->|"past print times<br/>(Twin asks)"| TW
   TW e10@-.->|"alerts only while<br/>an ESP32 is offline"| NT
 
@@ -80,7 +80,6 @@ flowchart LR
   e3@{ animate: true }
   e4@{ animate: true }
   e6@{ animate: true }
-  e7@{ animate: true }
   e8@{ animate: true }
 
   linkStyle 0,7 stroke:#4ea8f2,stroke-width:2px
@@ -100,7 +99,10 @@ HTTP object model (`/rr_model`) and its two load cells, and sends phone notifica
 - the printer **pauses, resumes, is cancelled/stops or halts** (state transitions),
 - the printer emits a **message, warning or error** (e.g. `M118` from a macro),
 - a spool that is being consumed has **less than 2 h of filament left** (once per spool,
-  re-armed above 2.5 h, i.e. a new spool).
+  re-armed above 2.5 h, i.e. a new spool),
+- the **Duet stops answering for 1 min** while printing, paused or with a job loaded ("Duet
+  Unreachable": switched off or lost the network) and "Duet Back Online" when it answers again.
+  No alert when it was idle without a job (switched off for maintenance).
 
 | Printer | Board (PlatformIO env) | Cell 1 DOUT / SCK | Cell 2 DOUT / SCK |
 |---------|------------------------|-------------------|-------------------|
@@ -178,7 +180,10 @@ reservation) and allow Python through the Windows firewall on private networks.
 python twin/twin_server.py   # or run_twin.bat; http://localhost:5053, standard library only
 ```
 
-One page with both printers, read only (it never sends commands):
+One page with both printers, read only (it never sends commands). It doesn't poll the Duets:
+every 10 s it asks each ESP32, which already reads its Duet (state, job, belt position) and has
+the spools, so the data is up to ~20 s old. If an ESP32 has no Duet data newer than 30 s, the
+card shows "no data from the Duet since hh:mm" instead of the old state.
 
 - **Piece:** when a job starts, the G-code is downloaded once from the Duet (~2 min for 30 MB)
   and its outer walls are drawn in 3D, cut by the gantry plane at the current belt position
@@ -194,12 +199,13 @@ One page with both printers, read only (it never sends commands):
   them shows when the cell's empty / full / reference rate last changed; the ESP32s don't keep
   that date, so the twin records it (`twin/cell_updates.json`) while it is running.
 
-- **ESP32 watchdog:** if an ESP32's `/api/spools` doesn't answer for 2 min while its Duet
-  does, the twin sends **"ESP32 Offline"** to that printer's ntfy topic and takes over its
+- **ESP32 watchdog:** if an ESP32's `/api/spools` doesn't answer for 2 min, the twin asks
+  that Duet once (again every minute while it doesn't answer); if the Duet answers, the twin sends **"ESP32 Offline"** to that printer's ntfy topic and takes over its
   printer alerts ([`backup_monitor.py`](backup_monitor.py): start, pause with reason, resume,
-  stop, halt, finish/cancel, part reaching edge, marked "(PC backup monitor)"; no Filament Low,
-  no job logs) until the ESP32 answers twice in a row ("ESP32 Back Online"). The printer card
-  shows it while active. `TWIN_BACKUP=0` turns it off. Without the twin running:
+  stop, halt, finish/cancel, part reaching edge, Duet unreachable, marked "(PC backup
+  monitor)"; no Filament Low, no job logs) until the ESP32 answers twice in a row ("ESP32 Back
+  Online"). The printer card shows it while active, with the printer state from the backup
+  monitor's own Duet reads. `TWIN_BACKUP=0` turns it off. Without the twin running:
   `python backup_monitor.py p1|p2` (exits when the ESP32 answers, `--keep` to stay).
   Not detected: an ESP32 that answers but can't reach ntfy.
 

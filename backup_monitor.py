@@ -9,7 +9,8 @@ stops it once the ESP32 answers again. It can also be run by hand:
 
 It sends the same ntfy alerts as the firmware's printer monitor (printer.cpp), to that printer's
 topic: Print Started / Paused (with the Duet's reason) / Resuming / Stopped / Halted / Finished /
-Cancelled / Aborted and Part Reaching Edge, marked "(PC backup monitor)". Not covered: Filament
+Cancelled / Aborted, Part Reaching Edge and Duet Unreachable / Back Online, marked "(PC backup
+monitor)". Not covered: Filament
 Low (the load cells are on the ESP32) and job logs (log_server.py only gets them from the ESP32).
 Run by hand, it exits by itself once the ESP32 answers ESP_BACK_OK times in a row (--keep: never).
 
@@ -42,6 +43,8 @@ REQUEST_STATE_S = 10
 PAUSE_REPLY_WINDOW_S = REQUEST_STATE_S + 5
 PRINTER_FRONT_MM = 800
 PART_EDGE_WARN_MM = 10
+DUET_DOWN_S = 60    # "Duet Unreachable": failed polls in a row for this long (DUET_DOWN_MS)...
+DUET_DOWN_POLLS = 3  # ...and at least this many
 TIMEOUT = 10
 
 # ESP32 watchdog (twin_server.py and the stand-alone run)
@@ -125,7 +128,12 @@ class Monitor:
         self.prev_seqs = None
         self.prev_status = None
         self.layer = None
+        self.file = None  # job.file.fileName of the last job read
+        self.z = None     # belt Z of the last poll
         self.job_polled = False
+        self.down = {"fails": 0, "since": 0.0, "sent": False, "logged": False}
+        # Last Duet values for the twin while it runs (snapshot()), under self.lock
+        self.snap = {"online": False, "status": None, "job": None, "z": None, "last_seen": None}
         self.job = None  # {file, start, pause_start, paused_total, edge_*, mid_print}
 
     def log(self, text: str) -> None:
@@ -179,9 +187,26 @@ class Monitor:
         with self.lock:
             return "\n".join(t for ms, t in self.replies if now - ms <= PAUSE_REPLY_WINDOW_S)
 
+    def read_job(self) -> dict | None:
+        """One `job` read per poll (layer, job log, twin), before the status like the firmware."""
+        job = self.model("job", "d99vno")
+        if not isinstance(job, dict):
+            self.layer = None
+            return None
+        self.layer = job.get("layer") if isinstance(job.get("layer"), int) else None
+        self.file = (job.get("file") or {}).get("fileName")
+        with self.lock:
+            self.snap["job"] = job
+        return job
+
+    def read_z(self) -> None:
+        axes = self.model("move.axes", "d99vno") or []
+        self.z = next((a.get("machinePosition") for a in axes if a.get("letter") == "Z"), None)
+        if self.z is not None:
+            with self.lock:
+                self.snap["z"] = self.z
+
     def check_state(self) -> str | None:
-        layer = self.model("job.layer", "d99nfo")
-        self.layer = layer if isinstance(layer, int) else None
         status = self.model("state.status", "d99nfo")
         last = self.prev_status
         if status is not None and last is not None and status != last:
@@ -202,15 +227,52 @@ class Monitor:
                             "urgent", "octagonal_sign,warning")
         if status is not None:
             self.prev_status = status
+        with self.lock:
+            self.snap["online"] = status is not None
+            if status is not None:
+                self.snap.update(status=status, last_seen=time.time())
         if self.verbose:
             self.log(f"{datetime.now():%H:%M:%S} state: {status}  layer: {self.layer}")
         return status
 
-    def check_job(self, status) -> None:
-        if status is None:
+    def check_reachable(self, ok: bool) -> None:
+        """Same as printer.cpp checkDuetReachable: "Duet Unreachable" only if something was going
+        on, "Duet Back Online" only after it."""
+        d = self.down
+        if ok:
+            if d["sent"]:
+                self.notify("Duet Back Online",
+                            f"{self.short}\nAnswering again after {fmt_duration(time.monotonic() - d['since'])}"
+                            f"\nState: {self.prev_status}"
+                            + (f"\nJob: {job_name(self.file)}" if self.file else "\nNo job"),
+                            "high", "white_check_mark")
+            d.update(fails=0, sent=False, logged=False)
             return
-        job = self.model("job", "d99vno")
-        if job is None:
+        d["fails"] += 1
+        if d["fails"] == 1:
+            d["since"] = time.monotonic()
+        down = time.monotonic() - d["since"]
+        if d["sent"] or d["fails"] < DUET_DOWN_POLLS or down < DUET_DOWN_S:
+            return
+        last = self.prev_status
+        if not (last in PRINTING | PAUSED | {"resuming"} or self.file):
+            if not d["logged"]:
+                self.log(f"Duet unreachable, last state {last} without a job: no alert")
+            d["logged"] = True
+            return
+        d["sent"] = True
+        self.notify("Duet Unreachable",
+                    f"{self.short}\nNo answer from the Duet for {fmt_duration(down)} "
+                    f"(switched off or network down)\nLast state: {last}"
+                    + (f"\nJob: {job_name(self.file)}" if self.file else ""),
+                    "urgent", "rotating_light,electric_plug")
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return dict(self.snap)
+
+    def check_job(self, status, job: dict | None) -> None:
+        if status is None or job is None:
             return
         now = time.time()
         file_name = (job.get("file") or {}).get("fileName")
@@ -256,8 +318,7 @@ class Monitor:
             return
         if self.layer is None or self.layer < 1:
             return  # start G-code: Z still holds the previous print's position until G92 Z0
-        axes = self.model("move.axes", "d99vno") or []
-        z = next((a.get("machinePosition") for a in axes if a.get("letter") == "Z"), None)
+        z = self.z  # read this poll
         if z is None:
             return
         first_read = not log["edge_checked"]
@@ -283,8 +344,13 @@ class Monitor:
     def _state_loop(self) -> None:
         while not self._stop.is_set():
             try:
+                job = self.read_job()  # first: the pause alert shows this poll's layer
                 status = self.check_state()
-                self.check_job(status)
+                self.check_reachable(status is not None)
+                self.z = None
+                if status is not None:
+                    self.read_z()
+                self.check_job(status, job)
                 self.check_part_edge(status)
             except Exception as e:  # never let one bad poll stop the backup
                 self.log(f"error: {e!r}")

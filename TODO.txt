@@ -1,4 +1,3 @@
-al pausar por tooLittleMovement, enviar un Gcode para hacer retraction con feedAmount:100mm, feedRate: 10mm/s. Luego enviar extrusion y resume
 
 twin sin peticiones de estado a la Duet: que el twin saque todo de la ESP32 (menos carga y conexiones a la Duet, una sola fuente de verdad). La latencia (hasta ~20 s) no es problema.
   - firmware: agregar al filtro de `job` filePosition, size, timesLeft, build.objects, lastModified; sacar job.layer de `job` (quitar la peticion aparte); leer move.axes Z en cada poll de 10 s (no solo imprimiendo desde la capa 1)
@@ -15,3 +14,4 @@ aviso ntfy "Duet Unreachable" en la ESP32 (printer.cpp): hoy si la Duet no respo
   - cuando vuelve a responder -> clearProblem + "Duet Back Online" (con el estado actual) SOLO si antes se envio el Unreachable (prenderla tras mantenimiento no avisa)
   - caso borde aceptado: si se apaga en los primeros segundos tras terminar, antes de que el poll de 10 s vea idle, puede llegar el aviso
   - mismo aviso en backup_monitor.py para mantenerlo en sync; actualizar README/CLAUDE.md/flow.js; flash ESP32s
+

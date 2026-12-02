@@ -778,10 +778,14 @@ class Card {
     const job = p.job;
     this.main.updateSpools(p.spools);
     this.main.printing = p.online && (p.status === "processing" || p.status === "simulating");
+    // Duet data comes from the ESP32 (up to ~20 s old); older than 30 s = not shown as current
     const status = p.online ? p.status || "?" : "offline";
-    this.f.status.textContent = status;
+    this.f.status.textContent = p.online ? status : "no data";
     this.f.status.className = `badge ${status}`;
-    this.set("error", p.online ? "" : `Duet: ${p.error || "offline"}`);
+    const since = p.last_seen ? new Date(p.last_seen * 1000).toLocaleString(undefined, {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : null;
+    const noData = since ? `No data from the Duet since ${since}` : "No data from the Duet";
+    this.set("error", p.online ? "" : `${noData} (${p.error || "offline"})`);
 
     // piece
     const piece = p.piece || {};
@@ -799,7 +803,7 @@ class Card {
       if (this.modelUrl) this.loadModel(this.modelUrl, piece.model_cfg);
     }
     let overlay = "";
-    if (!p.online) overlay = "Printer offline";
+    if (!p.online) overlay = noData;
     else if (!job) overlay = "No job running";
     else if (piece.status === "loading" && !this.viewer.stl)
       overlay = `Reading G-code from the printer… ${num(piece.progress, 0)}%`;

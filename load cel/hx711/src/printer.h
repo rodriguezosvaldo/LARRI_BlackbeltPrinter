@@ -7,5 +7,6 @@
 
 void printerBegin();  // starts the polling tasks
 
-// Latest printer state for the dashboard: {url, online, status, layer, file, last_seen}
+// Latest printer state for the dashboard and the twin:
+// {url, online, status, layer, file, last_seen, now, z, job (filtered Duet `job`)}
 void printerStatusJson(JsonObject out);

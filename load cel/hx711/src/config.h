@@ -112,6 +112,11 @@ const unsigned long REQUEST_STATE_MS = 10000;  // layer / state / job log / fila
 const double FILAMENT_LOW_HOURS = 2.0;    // alert when a spool has less than this left
 const double FILAMENT_CLEAR_HOURS = 10;  // re-arm the alert above this
 const double FILAMENT_DIAMETER = 1.75;    // mm - for volumetric rate in the job log
+// "Duet Unreachable" ntfy: the Duet fails at least DUET_DOWN_POLLS state polls in a row spanning
+// DUET_DOWN_MS, and something was going on (printing/paused or a job loaded). Not sent when it
+// was idle without a job (switched off for maintenance).
+const unsigned long DUET_DOWN_MS = 60000;
+const int DUET_DOWN_POLLS = 3;
 // Part leaving the printer: the belt carries the first printed end from the nozzle line (belt Z
 // = 0 after the start G92 Z0) to the front edge PRINTER_FRONT_MM ahead (twin PRINTER.front).
 // One ntfy per job when belt Z (move.axes Z machinePosition) reaches front − warn distance,

@@ -17,8 +17,8 @@ the PC only stores logs (and, from the twin, sends the printer alerts while an E
    printer replies and load-cell rows; written to `logs/` in the old formats.
 3. **`twin/`** — read-only digital twin web app on the PC (stdlib only, port 5053), see below.
 4. **`backup_monitor.py`** — `Monitor(key)`: port of `printer.cpp`'s ntfy alerts for one
-   printer (no Filament Low, no job logs), `start()`/`stop()` threads; run by the twin's
-   watchdog or by hand (`python backup_monitor.py p1|p2`). Keep its alert texts/conditions and
+   printer (no Filament Low, no job logs), `start()`/`stop()` threads, `snapshot()` (its last
+   Duet reads, shown by the twin while it runs); run by the twin's watchdog or by hand (`python backup_monitor.py p1|p2`). Keep its alert texts/conditions and
    constants in sync with `printer.cpp` / `config.h`.
 5. **`temporal_servo_test/`** — temporary test bench for a Feetech STS3215 12 V bus servo
    (planned use: move the Hall magnet to drive retraction/feed). Own PlatformIO project
@@ -73,8 +73,9 @@ slow/offline PC or ntfy never delays polling or the web page.
   (`seqs.reply` change → `/rr_reply` → logged on the PC only, no ntfy: pause/resume come from
   `checkStateStatus`, print start/end from `checkJobLog`; the replies from the last `REQUEST_STATE_MS` + 5 s
   are added to the "Print Paused" ntfy and the job-log `PAUSE` line as the reason), and every
-  10 s `checkLayer`
-  → `checkStateStatus` → `checkJobLog` → `checkPartEdge` → `checkFilamentTime`. All Duet reads go through
+  10 s `readJob` (one filtered `job` read: layer, job log, twin) → `checkStateStatus` →
+  `checkDuetReachable` → `readBeltZ` (every poll) → `checkJobLog` → `checkPartEdge` →
+  `checkFilamentTime`. All Duet reads go through
   `duetModel()` = `GET {PRINTER_URL}/rr_model?key=...` (ArduinoJson, with a filter for `job`).
   See the [Object Model docs](https://github.com/Duet3D/RepRapFirmware/wiki/Object-Model-Documentation)
   and `isPrinting`/`isStopped` for the state vocabulary.
@@ -93,10 +94,18 @@ slow/offline PC or ntfy never delays polling or the web page.
     start by `G92 Z0`) and, once per job, notifies "Part Reaching Edge" (+ `EDGE` job-log line)
     when it reaches `PRINTER_FRONT_MM` − `PART_EDGE_WARN_MM`; skipped if a job running at boot
     is already past it.
+  - `checkDuetReachable`: `state.status` failing ≥ `DUET_DOWN_POLLS` polls in a row spanning
+    `DUET_DOWN_MS` → "Duet Unreachable" (`notifyOnce("duet_unreachable")`, urgent) only if the
+    last known state was printing/pausing/paused/resuming or a job was loaded (`prevFile`); idle
+    without a job = serial log only. "Duet Back Online" (+ `clearProblem`) only after that alert.
+    Same logic in `backup_monitor.check_reachable`.
   - `checkFilamentTime` reads the spool module directly: only cells with `consuming`, using
     `hours_left_live`, skipping cells at/below `empty` (+ tension offset); key
     `filament_low:cellN`, re-armed above `FILAMENT_CLEAR_HOURS`.
-  - Shared state for the dashboard is in `shared` under `stateLock` (`printerStatusJson`).
+  - Shared state for the dashboard and the twin is in `shared` under `stateLock`
+    (`printerStatusJson` → `/api/spools` `printer`: `status`, `online`, `layer`, `file`,
+    `last_seen` (last `state.status` answer), `now` (ESP32 clock), `z`, `job` = the filtered
+    Duet `job` as read). The twin reads the Duet only through it: keep these fields.
 - **`spool.cpp`** (port of `spool_monitor.py` `CellHistory` + `cell_view`): per-cell ring buffer
   of (unix, counts) over `RATE_WINDOW`, jump detection (median of last 15), least-squares live
   rate, current = fitted value or last-minute mean (`FIT_MAX_DEVIATION`), `TENSION_OFFSET` added
@@ -138,9 +147,11 @@ prefix, before ` - `/a number/a lowercase word, joined by `_`; duplicates skippe
 
 ## `twin/` (digital twin)
 
-`twin_server.py` (`ThreadingHTTPServer`, `TWIN_PORT` 5053): one thread per Duet polls
-`rr_model` (`state.status`, `job`, `move.axes`) every 2 s, one per
-ESP32 polls `/api/spools` every 5 s; `GET /api/state` returns both. When `job.file.fileName`
+`twin_server.py` (`ThreadingHTTPServer`, `TWIN_PORT` 5053) doesn't poll the Duets: one thread
+per ESP32 polls `/api/spools` every `ESP_POLL_S` (10 s) and takes the spools and the Duet state
+from its `printer` block (`duet_view`; data up to ~20 s old; `online` = false when
+`now − last_seen` > `STALE_S` (30 s), the page then shows "no data from the Duet since hh:mm";
+an old firmware without `job`/`z` still gives status/file/layer). `GET /api/state` returns it. When `job.file.fileName`
 changes, the G-code is streamed from `rr_download` through `gcode.Parser` (outer walls only,
 points < 1.5 mm apart dropped) and cached gzipped in `twin/cache/<hash>.json.gz`
 (`/api/piece/<p1|p2>`). STLs in `twin/models/` are matched by `job.build.objects` name or G-code
@@ -156,9 +167,11 @@ nozzle line on the gantry plane (frozen in place unless `state.status` is proces
 `logs/print_time_history.csv` (`history_for`, imports `part_name` from `log_server.py`); the page
 shows "historic end" = now + average − `job.duration` (the Duet excludes pauses from it).
 ESP32 watchdog (`Watchdog`, fed by `poll_esp`): `/api/spools` unanswered for
-`backup.ESP_DOWN_S` (120 s, from twin start too) while `state[key].online` (Duet answers) →
-"ESP32 Offline" ntfy + `backup_monitor.Monitor` in `backups[key]`, `state[key].backup` = true
-(shown on the card); stopped with "ESP32 Back Online" after `ESP_BACK_OK` answers in a row.
+`backup.ESP_DOWN_S` (120 s, from twin start too) → one `state.status` + `job` request to the Duet
+(repeated every `DUET_CHECK_S` while it doesn't answer); if it answers → "ESP32 Offline" ntfy +
+`backup_monitor.Monitor` in `backups[key]`, `state[key].backup` = true (shown on the card), and
+the card shows the monitor's `snapshot()` (`backup_view`); stopped with "ESP32 Back Online"
+after `ESP_BACK_OK` answers in a row. The only other Duet request is the G-code download.
 `TWIN_BACKUP=0` disables it.
 `web/flow.html` + `flow.js` (static, no API): animated data-flow diagram (who asks whom, timings
 from `config.h` / `pclog.cpp` / `twin_server.py`); `NODES`/`FLOWS`/`STORIES` are hand-written —
