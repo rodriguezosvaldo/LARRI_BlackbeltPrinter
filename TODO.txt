@@ -1,4 +1,3 @@
-flash ESP32s (P1 y P2): pausas con Z/% en el job log y printer.job_log en /api/spools (branch report)
 
 twin sin peticiones de estado a la Duet: que el twin saque todo de la ESP32 (menos carga y conexiones a la Duet, una sola fuente de verdad). La latencia (hasta ~20 s) no es problema.
   - firmware: agregar al filtro de `job` filePosition, size, timesLeft, build.objects, lastModified; sacar job.layer de `job` (quitar la peticion aparte); leer move.axes Z en cada poll de 10 s (no solo imprimiendo desde la capa 1)
