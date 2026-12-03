@@ -9,3 +9,4 @@ twin/cache/
 twin/cell_updates.json
 temporal gcodes
 temporal_servo_test/
+.claude/
