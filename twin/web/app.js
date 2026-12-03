@@ -14,7 +14,8 @@ import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer
 const POLL_MS = 2000;
 const DEFAULT_GANTRY_ANGLE = 35;
 const COLORS = { printed: 0xff8a3d, ghost: 0x6b7785, belt: 0x20262d, plane: 0x4ea8f2,
-                 dimTotal: 0x6b7785, dimDone: 0xff8a3d }; // same as ghost / printed piece
+                 dimTotal: 0x6b7785, dimDone: 0xff8a3d, // same as ghost / printed piece
+                 pause: 0xef5b5b };
 const AXES = { x: 0, y: 1, z: 2 };
 // Tooltip of "end ≈" in the job line (&#10; = line break inside the title attribute)
 const END_HINT = "Now + Duet job.timesLeft.filament (filament-based estimate).&#10;" +
@@ -78,6 +79,9 @@ class Viewer {
     this.source = "toolpath";
     this.clipPrinted = new THREE.Plane();
     this.clipGhost = new THREE.Plane();
+    this.pauses = []; // [{z, pct}] from the ESP32 job (belt Z when each pause was seen)
+    this.pauseKey = "";
+    this.pauseObjs = [];
 
     new ResizeObserver(() => this.resize()).observe(el);
     this.resize();
@@ -106,7 +110,43 @@ class Viewer {
     this.toolpath = null;
     this.stl = null;
     this.belt = this.plane = this.stage = null;
+    this.pauseObjs = [];
     this.onChange?.();
+  }
+
+  // Pauses: red gantry planes (same style as the blue one) fixed at the belt Z of each pause, each
+  // with a dimension from the first printed end and the job %. Part view only.
+  setPauses(pauses) {
+    const list = (pauses || []).filter((p) => p.z != null);
+    const key = JSON.stringify(list.map((p) => [p.z, p.pct]));
+    if (key === this.pauseKey) return;
+    this.pauseKey = key;
+    this.pauses = list;
+    this.drawPauses();
+  }
+
+  drawPauses() {
+    for (const o of this.pauseObjs) {
+      this.world.remove(o);
+      o.traverse((c) => { c.geometry?.dispose(); c.material?.dispose?.(); });
+    }
+    this.pauseObjs = [];
+    const st = this.stage;
+    if (!st || !this.plane) return;
+    const a = (this.angle * Math.PI) / 180, cot = Math.cos(a) / Math.sin(a), h = this.planeH / 2;
+    const d0 = st.box.min.z, d1 = st.box.max.z;
+    this.pauses.forEach((p, i) => {
+      const plane = new THREE.Mesh(this.plane.geometry.clone(), new THREE.MeshBasicMaterial({
+        color: COLORS.pause, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false }));
+      plane.position.set(this.planeX, h, p.z - h * cot);
+      plane.rotation.set(-(Math.PI / 2 - a), 0, 0);
+      // dimensions further out than total / printed, one row per pause
+      const dim = dimension(st.box.min.x - 250 - 80 * i, COLORS.pause, "dim pause");
+      const dz = Math.min(Math.max(p.z, d0), d1);
+      dim.set(d0, dz, `P${i + 1} · ${Math.round(dz - d0)} mm` + (p.pct != null ? ` · ${p.pct.toFixed(1)}%` : ""));
+      this.world.add(plane, dim.obj);
+      this.pauseObjs.push(plane, dim.obj);
+    });
   }
 
   // piece = /api/piece JSON: runs [[z, [x0, y0, x1, y1, ...]], ...] in G-code coordinates
@@ -234,6 +274,7 @@ class Viewer {
       pct: label("pct"),
     };
     for (const k of ["total", "done", "pct"]) this.world.add(this.stage[k].obj ?? this.stage[k]);
+    this.drawPauses();
   }
 
   showSource() {
@@ -775,7 +816,8 @@ class Card {
 
   render(p) {
     this.set("label", p.label);
-    const job = p.job;
+    // fin = the last job (from the ESP32) once it ended: kept with its piece until a new job
+    const job = p.job, fin = job ? null : p.finished;
     this.main.updateSpools(p.spools);
     this.main.printing = p.online && (p.status === "processing" || p.status === "simulating");
     // Duet data comes from the ESP32 (up to ~20 s old); older than 30 s = not shown as current
@@ -789,7 +831,7 @@ class Card {
 
     // piece
     const piece = p.piece || {};
-    if (!job || piece.status === "none") {
+    if ((!job && !fin) || piece.status === "none") {
       if (this.pieceId) { this.viewer.clear(); this.syncButtons(); }
       this.pieceId = null;
     } else if (piece.status === "ready" && piece.id !== this.pieceId) {
@@ -803,18 +845,27 @@ class Card {
       if (this.modelUrl) this.loadModel(this.modelUrl, piece.model_cfg);
     }
     let overlay = "";
-    if (!p.online) overlay = noData;
-    else if (!job) overlay = "No job running";
+    if (!p.online && !fin) overlay = noData;
+    else if (!job && !fin) overlay = "No job running";
     else if (piece.status === "loading" && !this.viewer.stl)
       overlay = `Reading G-code from the printer… ${num(piece.progress, 0)}%`;
     else if (piece.status === "error" && !this.viewer.stl) overlay = `Could not read the G-code (${piece.error}), retrying in a minute…`;
     this.f.overlay.textContent = overlay;
     this.f.overlay.style.display = overlay ? "" : "none";
-    this.viewer.update(job ? p.z : null, job?.percent ?? null);
+    // finished: piece frozen at the job's last belt Z
+    this.viewer.update(job ? p.z : fin ? fin.z : null, job?.percent ?? fin?.percent ?? null);
+    this.viewer.setPauses(p.pauses);
     this.syncButtons();
 
     // job
-    this.set("file", job ? job.file.replace(/\.gcode$/i, "") : "—");
+    const cur = job || fin;
+    this.set("file", cur ? cur.file.replace(/\.gcode$/i, "") : "—");
+    const tag = this.f.jobtag;
+    tag.hidden = !fin;
+    if (fin) {
+      tag.textContent = fin.result === "finished" ? "Job finished" : fin.result ? `Job ${fin.result}` : "Job ended";
+      tag.className = `tag jobtag ${fin.result || ""}`;
+    }
     const fmtEnd = (s) => new Date(Date.now() + s * 1000).toLocaleString(undefined, {
       weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
     const endTxt = job?.time_left != null ? fmtEnd(job.time_left) : null;
@@ -836,10 +887,17 @@ class Card {
         ? `historic end ≈ ${fmtEnd(left)}`
         : `historic avg passed (${fmtDur(-left)} over)`) + "</b>";
     }
+    const np = (p.pauses || []).length;
+    const pauseTxt = np ? ` · ${np} pause${np > 1 ? "s" : ""}` : "";
     const info = job
       ? `<span>elapsed ${fmtDur(job.duration)} · left ≈ ${fmtDur(job.time_left)}` +
         (endTxt ? ` · <b class="end" title="${END_HINT}">end ≈ ${endTxt}</b>` : "") +
-        `</span>` + histHtml
+        pauseTxt + `</span>` + histHtml
+      : fin
+      ? `<span>${fin.end ? `ended ${fmtDate(fin.end)} · total ${fmtDur(fin.end - fin.start)} · ` : ""}` +
+        `paused ${fmtDur(fin.paused_s)}${pauseTxt}` +
+        (fin.extruded_mm != null ? ` · ${(fin.extruded_mm / 1000).toFixed(2)} m filament` : "") + `</span>` +
+        (fin.report ? `<a class="report" href="${fin.report}" target="_blank" rel="noopener">Report</a>` : "")
       : "";
     // Only when it changed (about once a minute): rewriting it every poll closes the tooltip
     if (info !== this.jobInfo) this.f.jobinfo.innerHTML = this.jobInfo = info;

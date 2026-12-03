@@ -7,6 +7,7 @@ belt Z) and serves twin/web/. It doesn't poll the Duets: one source of truth, le
     GET /api/state           both printers: job, % done, Z, spools, piece status
     GET /api/piece/<p1|p2>   the current job's piece (outer-wall toolpath from the G-code, see gcode.py)
     GET /models/<file>       STL files from twin/models/ (shown instead of the toolpath when one matches)
+    GET /reports/<file>      job reports from logs/reports/ (report.py)
 
 The G-code of a new job is downloaded once from the Duet (rr_download, ~2 min for 30 MB) and the
 reduced piece is cached in twin/cache/. Nothing is ever sent to the printers besides GETs.
@@ -16,6 +17,10 @@ twin asks that Duet once (and again every DUET_CHECK_S while it doesn't answer);
 the twin sends "ESP32 Offline" to that printer's ntfy topic and runs backup_monitor.Monitor (the
 printer alerts) until the ESP32 answers again, showing the printer from the monitor's Duet reads
 meanwhile (TWIN_BACKUP=0: off).
+
+Job log from the ESP32 (/api/spools printer.job_log, the current job or the last one until the
+next starts): its pauses (belt Z and %) are drawn as red planes in the Part view; once it has ended
+the twin keeps showing that job ("finished") and writes its report to logs/reports/ (report.py).
 """
 
 import csv
@@ -34,9 +39,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import gcode
+import report
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from log_server import HISTORY_FILE, part_name  # noqa: E402  (same part rule as the CSV)
+from log_server import HISTORY_FILE, LOG_DIR, part_name  # noqa: E402  (same part rule as the CSV)
 import backup_monitor as backup  # noqa: E402  (ESP32 watchdog)
 
 PORT = int(os.getenv("TWIN_PORT", "5053"))
@@ -67,6 +73,10 @@ CACHE_DIR = ROOT / "cache"  # gitignored
 CELL_LOG = ROOT / "cell_updates.json"
 CELL_FIELDS = ("empty", "full", "ref_rate")
 SAFE_NAME = re.compile(r"^[\w .()+-]+\.(stl|json)$", re.IGNORECASE)
+REPORT_DIR = LOG_DIR / "reports"
+REPORT_INDEX = REPORT_DIR / ".index.json"  # ESP32 job key -> report file name
+SAFE_REPORT = re.compile(r"^[\w.-]+\.html$")
+SAFE_BASE = re.compile(r"^[\w.-]+$")
 STATIC_TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 
 lock = threading.Lock()
@@ -78,6 +88,9 @@ cell_log_lock = threading.Lock()
 history_lock = threading.Lock()
 history_cache: dict = {"mtime": None, "parts": {}}  # part -> (sum of print_min, count)
 backups: dict = {}  # printer key -> backup.Monitor while its ESP32 is offline (poll_esp only)
+report_lock = threading.Lock()
+report_index: dict = {}  # job key -> report file name
+reporting: set = set()   # job keys whose report is being written
 
 
 def history_for(part: str) -> dict | None:
@@ -211,6 +224,44 @@ def backup_view(mon) -> dict:
             if snap["last_seen"] is None else "ESP32 offline and the Duet doesn't answer the PC"}
 
 
+def finished_view(ej: dict) -> dict:
+    """The ESP32's ended job, in job_view's shape where the page / update_piece need it."""
+    path = ej.get("file") or ""
+    with report_lock:
+        rep_file = report_index.get(ej.get("key"))
+    return {
+        "path": path,
+        "file": path.rsplit("/", 1)[-1],
+        "size": ej.get("size") or 0,
+        "last_modified": ej.get("last_modified"),
+        "objects": [],
+        "start": ej.get("start"),
+        "end": ej.get("end"),
+        "result": ej.get("result"),
+        "percent": ej.get("percent"),
+        "z": ej.get("z"),  # last belt Z of the job: frozen piece position
+        "paused_s": ej.get("paused_s"),
+        "extruded_mm": ej.get("extruded_mm"),
+        "report": f"/reports/{urllib.parse.quote(rep_file)}" if rep_file else None,
+    }
+
+
+def refresh_job(key: str) -> None:
+    """state[key] "pauses" / "finished" from the Duet job and the ESP32 job block (under lock).
+    finished = the ESP32's ended job, shown until a new job starts (on the Duet or the ESP32)."""
+    st = state[key]
+    ej = st.get("esp_job")
+    job = st.get("job") if st.get("online") else None
+    if job:  # running: pauses only if the ESP32 is on this same job
+        same = ej and not ej.get("end") and ej.get("file") == job["path"]
+        st["pauses"], st["finished"] = (ej.get("pauses") or []) if same else [], None
+    elif ej and (ej.get("end") or st.get("online")):
+        # ended, or just ended on the Duet and the ESP32 hasn't polled yet (up to 10 s: result None)
+        st["pauses"], st["finished"] = ej.get("pauses") or [], finished_view(ej)
+    else:
+        st["pauses"], st["finished"] = [], None
+
+
 def poll_esp(key: str) -> None:
     base = PRINTERS[key]["esp"]
     while True:
@@ -226,7 +277,10 @@ def poll_esp(key: str) -> None:
                 c["config_updated"] = track_cell(key, name, c)
             upd = {"spools": cells, "spools_online": bool(p.get("online")),
                    "spools_error": p.get("error")}
-            upd.update(duet_view(p.get("printer") or {}))
+            pr = p.get("printer") or {}
+            upd.update(duet_view(pr))
+            if "job_log" in pr:  # older firmware: no job log
+                upd["esp_job"] = pr["job_log"]
             answered = True
         except (OSError, ValueError, KeyError, TypeError) as e:
             upd = {"spools_online": False, "spools_error": str(e)}
@@ -241,12 +295,18 @@ def poll_esp(key: str) -> None:
                 upd.update(online=False, error="ESP32 not answering")
         with lock:
             state[key].update(upd)
+            refresh_job(key)
             job = state[key].get("job") if state[key]["online"] else None
+            job = job or state[key]["finished"]  # keep the last job's piece until a new job
         if upd.get("online"):
             try:
                 update_piece(key, job)
             except Exception as e:  # never let one bad poll stop this printer's thread
                 print(f"[{key}] update_piece error: {e!r}")
+        try:
+            check_report(key)
+        except Exception as e:  # never let a report stop this printer's thread
+            print(f"[{key}] report error: {e!r}")
         time.sleep(ESP_POLL_S)
 
 
@@ -395,7 +455,8 @@ def load_piece(key: str, job: dict, pid: str) -> None:
 
 
 def update_piece(key: str, job: dict | None) -> None:
-    """Called after every Duet poll: (re)load the piece when the job changes."""
+    """Called after every Duet poll with the running job, or the ESP32's ended job (kept until a
+    new job starts), or None: (re)load the piece when the job changes."""
     with lock:
         piece = state[key]["piece"]
         if job is None:
@@ -415,6 +476,60 @@ def update_piece(key: str, job: dict | None) -> None:
                                "model": piece["model"], "model_cfg": cfg}
         pieces.pop(key, None)
     threading.Thread(target=load_piece, args=(key, job, pid), daemon=True).start()
+
+
+# ============================ Job reports ============================
+def load_report_index() -> None:
+    global report_index
+    try:
+        report_index = json.loads(REPORT_INDEX.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        report_index = {}
+    except (OSError, ValueError) as e:
+        print(f"[report] can't read {REPORT_INDEX.name}: {e}")
+        report_index = {}
+
+
+def check_report(key: str) -> None:
+    """Writes the report of the ESP32's ended job once, when its piece is ready (or can't be read:
+    then without the image). Works after a twin restart too: the ESP32 keeps the last job."""
+    with lock:
+        ej = state[key].get("esp_job")
+        fin = state[key].get("finished")
+        piece = state[key]["piece"]
+        data = pieces.get(key)
+    if not ej or not ej.get("end") or not fin or not SAFE_BASE.match(ej.get("base") or ""):
+        return
+    jk = ej.get("key")
+    with report_lock:
+        if not jk or jk in report_index or jk in reporting:
+            return
+        if piece.get("id") == piece_id(fin) and piece.get("status") == "ready" and data:
+            pass
+        elif piece.get("status") == "error" or not fin.get("size"):
+            data = None  # G-code unreadable: report without the image
+        else:
+            return  # piece still loading: next poll
+        reporting.add(jk)
+    threading.Thread(target=write_report, args=(key, dict(ej), data), daemon=True).start()
+
+
+def write_report(key: str, ej: dict, data: bytes | None) -> None:
+    jk = ej["key"]
+    try:
+        piece = json.loads(gzip.decompress(data)) if data else None
+        path = report.write_report(REPORT_DIR, PRINTERS[key]["label"], ej, piece)
+        print(f"[{key}] report: {path}")
+        with report_lock:
+            report_index[jk] = path.name
+            REPORT_INDEX.write_text(json.dumps(report_index, indent=1), encoding="utf-8")
+        with lock:
+            refresh_job(key)  # report link on the card
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"[{key}] can't write the report: {e!r}")
+    finally:
+        with report_lock:
+            reporting.discard(jk)
 
 
 # ============================ HTTP ============================
@@ -456,6 +571,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, b"bad name", "text/plain")
                 return
             self._file(MODEL_DIR / name, "model/stl")
+        elif path.startswith("/reports/"):
+            name = path[len("/reports/"):]
+            if not SAFE_REPORT.match(name):
+                self._send(400, b"bad name", "text/plain")
+                return
+            self._file(REPORT_DIR / name, "text/html; charset=utf-8")
         else:
             name = "index.html" if path == "/" else path.lstrip("/")
             ext = Path(name).suffix
@@ -470,10 +591,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     load_cell_log()
+    load_report_index()
     for key, cfg in PRINTERS.items():
         state[key] = {"key": key, "label": cfg["label"], "esp": cfg["esp"],
                       "online": False, "error": "not polled yet", "last_seen": None,
-                      "spools_online": False, "backup": False, "piece": {"status": "none"}}
+                      "spools_online": False, "backup": False, "piece": {"status": "none"},
+                      "esp_job": None, "pauses": [], "finished": None}
         threading.Thread(target=poll_esp, args=(key,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Twin on http://localhost:{PORT}")

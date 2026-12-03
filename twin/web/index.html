@@ -118,6 +118,10 @@
   [hidden] { display: none !important; }
   .tag { font-size: .7rem; padding: 1px 7px; border-radius: 99px; background: #23303a; color: var(--info); }
   .err { color: var(--bad); font-size: .85rem; }
+  .lbl.dim.pause { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
+  .tag.jobtag { color: var(--ok); background: color-mix(in srgb, var(--ok) 18%, transparent); vertical-align: 2px; }
+  .tag.jobtag.cancelled, .tag.jobtag.aborted { color: var(--warn); background: color-mix(in srgb, var(--warn) 18%, transparent); }
+  .report { margin-left: auto; color: var(--info); font-weight: 700; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -153,7 +157,7 @@
     </div>
     <div class="body">
       <div>
-        <div class="file" data-f="file">—</div>
+        <div class="file"><span data-f="file">—</span> <span class="tag jobtag" data-f="jobtag" hidden></span></div>
         <div class="muted jobinfo" data-f="jobinfo"></div>
       </div>
       <div>

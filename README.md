@@ -71,7 +71,7 @@ flowchart LR
   LS e6@-->|"saves"| LOGS
   D e7@-.->|"G-code once per print<br/>(Twin asks)"| TW
   E e8@-->|"status & spools every 10 s<br/>(Twin asks)"| TW
-  LOGS e9@-.->|"past print times<br/>(Twin asks)"| TW
+  LOGS e9@<-.->|"past print times (Twin asks),<br/>job reports (Twin writes)"| TW
   TW e10@-.->|"alerts only while<br/>an ESP32 is offline"| NT
 
   e0@{ animate: true }
@@ -164,8 +164,8 @@ python log_server.py        # or run_log_server.bat; port 5052, standard library
 
 The ESP32s send to it (same files as before, in `logs/`):
 
-- one log per print: `p1_243_<date>_<job>.log` with START, every PAUSE/RESUME, FILAMENT
-  CONSUMED and END,
+- one log per print: `p1_243_<date>_<job>.log` with START, every PAUSE (with the belt Z and
+  job %)/RESUME, FILAMENT CONSUMED and END,
 - printer messages: `replies_<printer-ip>.jsonl`,
 - load-cell readings every 2 s: `load_cells/<p1|p2>_<date>.csv` (sent once a minute).
 
@@ -193,6 +193,17 @@ card shows "no data from the Duet since hh:mm" instead of the old state.
   two dimension lines on the belt: the piece's total length and the length printed so far
   (everything up to the current belt Z).
 - **Job:** elapsed, time left and estimated end (Duet's filament-based estimate).
+- **Pauses** (Part view only): each pause of the job is a red gantry plane at the belt Z where it
+  happened, with a red dimension: distance from the first printed end and job %. Recorded by the
+  ESP32 (so they are not lost if the twin is off) and sent in its `/api/spools`.
+- **Finished job:** when a job ends, the card keeps it (piece, pauses, "Job finished" /
+  "Job cancelled", end time, total, pauses, filament) until the next job starts. The ESP32 keeps
+  the last job too, so this also works after a twin restart.
+- **Job report:** for each job that ends, the twin writes `logs/reports/<date>_<job>_<p1|p2>.html`:
+  job name, printer, start / end, duration, printing time, total pause time, filament consumed,
+  a side view of the part (SVG) with the pauses, and the list of pauses (time, duration, %, Duet
+  message). Linked as **Report** on the card. Written once per job; needs the twin running at
+  some point before the next job starts on that printer.
 - **Spools:** the ESP32 spool monitor for both cells (from each ESP32's `/api/spools`): %, when
   the spool runs out and time left (live or reference rate), current reading, empty reel, live
   and reference rate, and Calibration / Config buttons that open that ESP32's pages. Hovering

@@ -65,7 +65,7 @@ for (const p of [2, 1]) {
   addFlow({ id: `${k}-esp-model`, a: esp, b: duet, kind: "pull", cat: "status", period: 10,
     label: "status · 10 s", ...lab(170, 200, "end"), pts: pts([180, 368], [180, 122]),
     title: "Printer status",
-    detail: "State (printing / paused / idle), job (file, layer, progress, time left), belt position. Source of all alerts and job logs, and of the Twin's printer view." });
+    detail: "State (printing / paused / idle), job (file, layer, progress, time left), belt position. Source of all alerts, job logs and pause positions, and of the Twin's printer view." });
   addFlow({ id: `${k}-esp-reply`, a: esp, b: duet, kind: "pull", cat: "status", period: 0.5,
     label: "messages · 0.5 s", ...lab(230, 200, "start"), pts: pts([220, 368], [220, 122]),
     title: "Printer messages",
@@ -102,7 +102,7 @@ for (const p of [2, 1]) {
   addFlow({ id: `${k}-twin-spools`, a: "twin", b: esp, kind: "pull", cat: "status", period: 10,
     label: "status & spools · 10 s", ...lab(347, 282, "end"), pts: pts([520, 122], [270, 368]),
     title: "Printer status & spool levels",
-    detail: "Everything the Twin shows: the Duet state the ESP32 already polled (status, job, layer, progress, belt position; up to ~20 s old, “no data from the Duet” past 30 s) and the spools (% left, feeding or not, time left)." });
+    detail: "Everything the Twin shows: the Duet state the ESP32 already polled (status, job, layer, progress, belt position; up to ~20 s old, “no data from the Duet” past 30 s) and the spools (% left, feeding or not, time left). Also the job log: the current job (or the last one until a new job starts) with its pauses (belt Z, %): red planes in the Part view, the finished job and its report." });
 }
 
 addFlow({ id: "twin-ntfy", a: "twin", b: "ntfy", kind: "push", cat: "alert", period: null,
@@ -136,6 +136,11 @@ addFlow({ id: "files-twin", a: "twin", b: "logs", kind: "pull", cat: "logs", per
   pts: [[600, 122], [600, 218]],
   title: "Print-time history",
   detail: "Average time of the same part, used for the “historic end” estimate." });
+addFlow({ id: "twin-report", a: "twin", b: "logs", kind: "push", cat: "logs", period: null,
+  when: "when a job ends", label: "job report", lx: 588, ly: 175, anchor: "end",
+  pts: [[576, 122], [576, 218]],
+  title: "Job report",
+  detail: "logs/reports/&lt;job&gt;.html: times, filament, total pause time and a side view of the part with the pauses." });
 
 const F = Object.fromEntries(FLOWS.map((f) => [f.id, f]));
 
@@ -151,8 +156,10 @@ const STORIES = [
     { text: "ESP32 fetches the new Duet message (e.g. filament runout).", flows: ["p1-esp-reply"] },
     { text: "Message saved on the PC.", flows: ["p1-esp-log", "log-files"] },
     { text: "Next poll: state = paused.", flows: ["p1-esp-model"] },
-    { text: "Sends “Print Paused” with the message as reason, and PAUSE to the job log.",
+    { text: "Sends “Print Paused” with the message as reason, and PAUSE (belt Z, %) to the job log.",
       flows: ["p1-esp-ntfy", "ntfy-phone", "p1-esp-log", "log-files"] },
+    { text: "Twin gets the pause from the ESP32 and draws it as a red plane in the Part view.",
+      flows: ["p1-twin-spools"] },
   ] },
   { title: "Spool runs low", steps: [
     { text: "ESP32 reads the load cells every 2 s.", flows: ["p1-cells-esp", "p1-cells-esp"] },
@@ -169,6 +176,7 @@ const STORIES = [
     { text: "Poll shows no active job.", flows: ["p1-esp-model"] },
     { text: "Sends “Print Finished” with the total time.", flows: ["p1-esp-ntfy", "ntfy-phone"] },
     { text: "Sends END + filament used; complete prints go to the time history.", flows: ["p1-esp-log", "log-files"] },
+    { text: "Twin keeps showing the finished job and writes its report.", flows: ["p1-twin-spools", "twin-report"] },
     { text: "Twin uses that history for future estimates of the same part.", flows: ["files-twin"] },
   ] },
   { title: "ESP32 restarts", steps: [

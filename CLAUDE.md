@@ -74,8 +74,9 @@ slow/offline PC or ntfy never delays polling or the web page.
   `checkStateStatus`, print start/end from `checkJobLog`; the replies from the last `REQUEST_STATE_MS` + 5 s
   are added to the "Print Paused" ntfy and the job-log `PAUSE` line as the reason), and every
   10 s `readJob` (one filtered `job` read: layer, job log, twin) → `checkStateStatus` →
-  `checkDuetReachable` → `readBeltZ` (every poll) → `checkJobLog` → `checkPartEdge` →
-  `checkFilamentTime`. All Duet reads go through
+  `checkDuetReachable` → `readBeltZ` (every poll) → `checkJobLog` → `publishJob` →
+  `checkPartEdge` → `checkFilamentTime` (`jobZValid()` = belt Z read this poll and `job.layer`
+  ≥ 1). All Duet reads go through
   `duetModel()` = `GET {PRINTER_URL}/rr_model?key=...` (ArduinoJson, with a filter for `job`).
   See the [Object Model docs](https://github.com/Duet3D/RepRapFirmware/wiki/Object-Model-Documentation)
   and `isPrinting`/`isStopped` for the state vocabulary.
@@ -89,8 +90,15 @@ slow/offline PC or ntfy never delays polling or the web page.
     and maps `key` (base + start unix) to it. Extruded length = sum of positive
     `job.rawExtrusion` deltas. A new job also sends the "Print Started" ntfy, skipped on the
     first job read after boot (`jobPolled`) so a print already running isn't announced.
-  - `checkPartEdge`: while printing and from `job.layer` ≥ 1 (during the start G-code Z still
-    holds the previous print's position until its `G92 Z0`), reads belt Z (`move.axes` Z `machinePosition`, ≈ 0 at the
+  - **Pauses / last job**: each pause is stored in `jobLog.pauses` (time, belt Z if `jobZValid`,
+    % = `rawExtrusion` / `job.file.filament`, duration, reason; max `MAX_PAUSES`) and written to
+    the `PAUSE` line as `Z <mm> mm  <pct>%`. `publishJob` copies `jobLog` to `sharedJob` (under
+    `stateLock`) every poll; `printerStatusJson` sends it as `printer.job_log` in `/api/spools`
+    (`file`, `size`, `last_modified`, `key`, `base`, `start`, `end`, `result`, `extruded_mm`,
+    `percent`, `paused_s`, `z` = last belt Z of the job, `pauses`), kept after the end until the
+    next job starts (the twin's finished view and report). `printer.job` is the raw Duet `job`.
+  - `checkPartEdge`: while printing and `jobZValid()` (during the start G-code Z still
+    holds the previous print's position until its `G92 Z0`), uses belt Z (≈ 0 at the
     start by `G92 Z0`) and, once per job, notifies "Part Reaching Edge" (+ `EDGE` job-log line)
     when it reaches `PRINTER_FRONT_MM` − `PART_EDGE_WARN_MM`; skipped if a job running at boot
     is already past it.
@@ -173,6 +181,18 @@ ESP32 watchdog (`Watchdog`, fed by `poll_esp`): `/api/spools` unanswered for
 the card shows the monitor's `snapshot()` (`backup_view`); stopped with "ESP32 Back Online"
 after `ESP_BACK_OK` answers in a row. The only other Duet request is the G-code download.
 `TWIN_BACKUP=0` disables it.
+**Pauses / finished job / reports:** `poll_esp` stores `printer.job_log` (firmware, above) as
+`state[key].esp_job`; `refresh_job` sets `state[key].pauses` (only if the ESP32 job is the running
+Duet job, or the ended one) and `state[key].finished` (`finished_view`: the ended ESP32 job, also
+or, while the backup monitor runs, a stale running job log with `result` null) until a new job
+starts; `poll_esp` passes `finished` to `update_piece` so the piece stays. The page draws `pauses` in the
+Part view only (`Viewer.setPauses`: red copies of the gantry plane + `dimension()`), freezes the
+piece at `finished.z` and shows a "Job finished/cancelled" tag + Report link. `check_report`
+(from `poll_esp`) writes `logs/reports/<date>_<job>_<p1|p2>.html` (from `base`) once per ESP32 job `key`
+(`logs/reports/.index.json`) when the piece is ready (without the image if the G-code can't be
+read), via `twin/report.py` (table + SVG side view: top silhouette per belt bin, printed part
+clipped at the last Z, pause lines tilted at the gantry angle; `python twin/report.py
+<cache.json.gz> [dir]` writes a test report). Served at `/reports/<file>`.
 `web/flow.html` + `flow.js` (static, no API): animated data-flow diagram (who asks whom, timings
 from `config.h` / `pclog.cpp` / `twin_server.py`); `NODES`/`FLOWS`/`STORIES` are hand-written —
 update them when a poll period or a request between devices changes. `#story-N` opens a story.

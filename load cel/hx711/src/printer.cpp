@@ -245,6 +245,10 @@ void readBeltZ() {
   xSemaphoreGive(stateLock);
 }
 
+// Belt Z (this poll's readBeltZ) belongs to the current print only from layer 1: during the start
+// G-code (heating, G28) it still holds the previous print's position until its G92 Z0
+bool jobZValid() { return hasBeltZ && prevHasLayer && prevLayer >= 1; }
+
 // state.status: main indicator of pause/stop/halt (edge detection). Returns "" if unknown.
 String checkStateStatus() {
   JsonDocument doc;
@@ -289,10 +293,26 @@ String checkStateStatus() {
 }
 
 // ============================ Print Job Log ============================
+struct Pause {
+  time_t t = 0;
+  bool hasZ = false, hasPct = false;
+  double z = 0, pct = 0;  // belt Z (mm) and job % (filament) when the pause was seen
+  double secs = -1;       // how long it lasted, -1 = still paused
+  String reason;          // Duet replies just before it ("" = none)
+};
+const size_t MAX_PAUSES = 30;  // per job, the first ones are kept
+
 struct JobLog {
   bool active = false;
   String file, base, key;
+  long size = 0;  // job.file.size / lastModified: the twin's piece id
+  String lastModified;
   time_t start = 0;
+  time_t end = 0;      // 0 = running
+  String result;       // finished / cancelled / aborted once ended
+  bool hasZ = false;   // last belt Z of the job (from layer 1)
+  double lastZ = 0;
+  std::vector<Pause> pauses;
   time_t pauseStart = 0;  // 0 = not paused
   double pausedTotal = 0;
   // Filament consumption: summed positive deltas of job.rawExtrusion
@@ -362,6 +382,7 @@ void jobLogResume(time_t now) {
   double paused = difftime(now, jobLog.pauseStart);
   jobLog.pausedTotal += paused;
   jobLog.pauseStart = 0;
+  if (!jobLog.pauses.empty() && jobLog.pauses.back().secs < 0) jobLog.pauses.back().secs = paused;
   jobWrite("RESUME  " + fmtDt(now) + "  (paused " + fmtDuration(paused) + ")");
 }
 
@@ -403,6 +424,8 @@ void jobLogEnd(JsonVariantConst job, time_t now) {
   if (!total) total = difftime(now, jobLog.start);
   jobWrite("END     " + fmtDt(now) + "  " + result + " | total " + fmtDuration(total) +
            " | paused " + fmtDuration(jobLog.pausedTotal));
+  jobLog.end = now;
+  jobLog.result = result;
   bool finished = !strcmp(result, "finished");
   // Print time history (PC): only prints run from start to end
   bool complete = !jobLog.needed || !jobLog.hasSample ||
@@ -448,28 +471,58 @@ void checkJobLog(const String& status, JsonVariantConst job) {
              "default", "printer");
   }
 
+  jobLog.size = job["file"]["size"] | 0L;
+  const char* lm = job["file"]["lastModified"];
+  jobLog.lastModified = lm ? lm : "";
+  double needed = 0;
+  for (JsonVariantConst v : job["file"]["filament"].as<JsonArrayConst>()) needed += v.as<double>();
+  if (needed > 0) jobLog.needed = needed;
+  if (jobZValid()) {
+    jobLog.hasZ = true;
+    jobLog.lastZ = beltZ;
+  }
+
   if (isPaused(status) && !jobLog.pauseStart) {
     jobLog.pauseStart = now;
     String reason = pauseReason;
     reason.replace("\n", " | ");
-    jobWrite("PAUSE   " + fmtDt(now) + (reason.length() ? "  (" + reason + ")" : ""));
+    // Where it paused: belt Z (the twin draws the gantry plane there) and job % (filament)
+    Pause pz;
+    pz.t = now;
+    pz.reason = reason.substring(0, 120);
+    pz.hasZ = jobZValid();
+    pz.z = beltZ;
+    pz.hasPct = jobLog.needed > 0 && job["rawExtrusion"].is<double>();
+    if (pz.hasPct) pz.pct = min(job["rawExtrusion"].as<double>() / jobLog.needed * 100, 100.0);
+    if (jobLog.pauses.size() < MAX_PAUSES) jobLog.pauses.push_back(pz);
+    char where[48] = "";
+    if (pz.hasZ) snprintf(where, sizeof(where), "  Z %.1f mm", pz.z);
+    if (pz.hasPct)
+      snprintf(where + strlen(where), sizeof(where) - strlen(where), "  %.1f%%", pz.pct);
+    jobWrite("PAUSE   " + fmtDt(now) + where + (reason.length() ? "  (" + reason + ")" : ""));
     pauseReason = "";
   } else if (!isPaused(status) && jobLog.pauseStart) {
     jobLogResume(now);
   }
   if (!job["rawExtrusion"].isNull()) jobLogSample(job["rawExtrusion"].as<double>(), now);
-  double needed = 0;
-  for (JsonVariantConst v : job["file"]["filament"].as<JsonArrayConst>()) needed += v.as<double>();
-  if (needed > 0) jobLog.needed = needed;
+}
+
+// Copy of the job log for /api/spools (the web server runs on the other core). Kept after the
+// job ends, until the next one starts: the twin shows it as finished and writes its report.
+JobLog sharedJob;
+
+void publishJob() {
+  if (!jobLog.start) return;
+  xSemaphoreTake(stateLock, portMAX_DELAY);
+  sharedJob = jobLog;
+  xSemaphoreGive(stateLock);
 }
 
 // Alert once per job when the belt has carried the first printed end close to the front edge
-// (belt Z = move.axes Z machinePosition, ≈ 0 at the start thanks to G92 Z0)
 void checkPartEdge(const String& status) {
   if (!jobLog.active || jobLog.edgeWarned || !isPrinting(status)) return;
-  // Not before the first layer: during the start G-code (heating, G28) the belt Z still holds the
-  // previous print's end position until G92 Z0 (prevLayer and beltZ are from this poll)
-  if (!prevHasLayer || prevLayer < 1 || !hasBeltZ) return;
+  // Not before the first layer (jobZValid; readJob and readBeltZ run first)
+  if (!jobZValid()) return;
   const double z = beltZ;
   bool firstRead = !jobLog.edgeChecked;
   jobLog.edgeChecked = true;
@@ -571,6 +624,7 @@ void stateTask(void*) {
       checkDuetReachable(status.length() > 0);
       if (status.length()) readBeltZ();
       checkJobLog(status, jobOk ? job["result"].as<JsonVariantConst>() : JsonVariantConst());
+      publishJob();
       checkPartEdge(status);
       checkFilamentTime();
     }
@@ -599,5 +653,39 @@ void printerStatusJson(JsonObject out) {
   if (timeValid()) out["now"] = (uint32_t)time(nullptr); else out["now"] = nullptr;
   if (shared.hasZ) out["z"] = shared.z; else out["z"] = nullptr;
   out["job"] = shared.job.as<JsonVariantConst>();
+  // Job log: current job, or the last one (end != null) until the next starts
+  const JobLog& j = sharedJob;
+  if (!j.start) {
+    out["job_log"] = nullptr;
+  } else {
+    JsonObject o = out["job_log"].to<JsonObject>();
+    o["file"] = j.file;
+    o["size"] = j.size;
+    if (j.lastModified.length()) o["last_modified"] = j.lastModified;
+    else o["last_modified"] = nullptr;
+    o["key"] = j.key;
+    o["base"] = j.base;
+    o["start"] = (long)j.start;
+    o["mid_print"] = j.startedMidPrint;  // log started mid-print: earlier pauses unknown
+    if (j.end) o["end"] = (long)j.end; else o["end"] = nullptr;
+    if (j.result.length()) o["result"] = j.result; else o["result"] = nullptr;
+    if (j.hasSample) o["extruded_mm"] = j.extruded; else o["extruded_mm"] = nullptr;
+    if (j.needed > 0) o["filament_mm"] = j.needed; else o["filament_mm"] = nullptr;
+    if (j.hasSample && j.needed > 0) o["percent"] = min(j.lastRaw / j.needed * 100, 100.0);
+    else o["percent"] = nullptr;
+    double paused = j.pausedTotal;
+    if (j.pauseStart && !j.end && timeValid()) paused += difftime(time(nullptr), j.pauseStart);
+    o["paused_s"] = lround(paused);
+    if (j.hasZ) o["z"] = j.lastZ; else o["z"] = nullptr;
+    JsonArray ps = o["pauses"].to<JsonArray>();
+    for (const Pause& pz : j.pauses) {
+      JsonObject x = ps.add<JsonObject>();
+      x["t"] = (long)pz.t;
+      if (pz.hasZ) x["z"] = pz.z; else x["z"] = nullptr;
+      if (pz.hasPct) x["pct"] = pz.pct; else x["pct"] = nullptr;
+      if (pz.secs >= 0) x["secs"] = lround(pz.secs); else x["secs"] = nullptr;
+      x["reason"] = pz.reason;
+    }
+  }
   xSemaphoreGive(stateLock);
 }
