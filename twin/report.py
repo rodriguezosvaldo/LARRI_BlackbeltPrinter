@@ -4,8 +4,11 @@ and the job's piece (outer-wall toolpath, see gcode.py). Standard library only.
 
 The image is an SVG side view of the piece in the part frame (like the twin's Part tab):
 horizontal = d along the belt, vertical = h above it, with h = y·sin(A), d = z − y·cos(A).
-Each pause is drawn as the gantry plane seen from the side (a line tilted at A through belt Z) with
-its distance from the first printed end and the job %.
+Only what was printed is drawn (printed_z): a job below 99.5% (rawExtrusion / G-code filament) is cut
+at the layer where the outer-wall length reaches that share (within ~1% of the extrusion on a real
+job); the job's last belt Z is not used for that, since it includes belt moves after a cancel. Each pause is drawn as the
+gantry plane seen from the side (a line tilted at A through belt Z) with its distance from the first
+printed end and the job %.
 """
 
 import html
@@ -16,9 +19,9 @@ from pathlib import Path
 
 BINS = 700            # silhouette resolution along the belt
 W, PAD_L, PAD_R = 960, 40, 40
-PAD_T = 70            # room for the pause labels above the piece
+PAD_T = 30            # room for the pause lines above the piece
 ROW = 22              # one dimension row per pause below the belt
-COL = {"piece": "#c9ced4", "printed": "#ff8a3d", "pause": "#e03131", "dim": "#6b7785",
+COL = {"printed": "#ff8a3d", "pause": "#e03131", "dim": "#6b7785",
        "belt": "#20262d", "text": "#20262d"}
 
 
@@ -51,18 +54,55 @@ def silhouette(piece: dict) -> tuple[list, float, float, float, float]:
         return [], 0, 0, 0, cos / sin
     top = [None] * BINS
     k = (BINS - 1) / (d1 - d0)
-    for z, p in piece["runs"]:
+    for z, p in piece["runs"]:  # every segment, not only its ends: a long wall has just 2 points
         for i in range(1, len(p), 2):
-            y = p[i]
-            b = int((z - y * cos - d0) * k)
-            h = y * sin
-            if top[b] is None or h > top[b]:
-                top[b] = h
+            ya = p[i]
+            yb = p[i + 2] if i + 2 < len(p) else ya
+            ba, bb = (z - ya * cos - d0) * k, (z - yb * cos - d0) * k
+            lo, hi = sorted((ba, bb))
+            for b in range(int(lo), int(hi) + 1):
+                t = (b - ba) / (bb - ba) if bb != ba else 0
+                h = (ya + (yb - ya) * min(max(t, 0), 1)) * sin
+                if top[b] is None or h > top[b]:
+                    top[b] = h
     h_max = max((h for h in top if h is not None), default=0)
     return top, d0, d1, h_max, cos / sin
 
 
-def side_view_svg(piece: dict, pauses: list, z_end, all_printed: bool) -> str:
+def printed_z(piece: dict, percent, z_end, finished: bool):
+    """G-code Z of the last printed layer, None = the whole piece. By job % (outer-wall length as a
+    proxy for the extrusion); without a % and not finished, by the last belt Z."""
+    if percent is not None:
+        if percent >= 99.5:
+            return None
+        lens = [(z, sum(math.dist(p[i:i + 2], p[i + 2:i + 4]) for i in range(0, len(p) - 2, 2)))
+                for z, p in piece["runs"]]
+        goal, acc = sum(n for _, n in lens) * percent / 100, 0.0
+        for z, n in sorted(lens):
+            acc += n
+            if acc >= goal:
+                return z
+        return None
+    if not finished and z_end is not None and z_end < (piece.get("z_max") or float("inf")):
+        return z_end
+    return None
+
+
+
+def job_cut_z(piece: dict, job: dict):
+    """printed_z for an ESP32 job block (also used by twin_server for the finished view), raised to
+    the last pause's belt Z: a pause past the cut was printed up to there."""
+    z_cut = printed_z(piece, job.get("percent"), job.get("z"), job.get("result") == "finished")
+    pz = [q["z"] for q in job.get("pauses") or [] if q.get("z") is not None]
+    if z_cut is not None and pz:
+        z_cut = max(z_cut, max(pz))
+    return z_cut
+
+
+def side_view_svg(piece: dict, pauses: list, z_cut) -> str:
+    cut = z_cut is not None
+    if cut:
+        piece = dict(piece, runs=[r for r in piece["runs"] if r[0] <= z_cut + 0.01])
     top, d0, d1, h_max, cot = silhouette(piece)
     if not top:
         return ""
@@ -96,16 +136,7 @@ def side_view_svg(piece: dict, pauses: list, z_end, all_printed: bool) -> str:
 
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {height:.0f}" '
            f'width="{W}" font-family="system-ui, Segoe UI, sans-serif" font-size="12">']
-    # printed = in front of the gantry plane at the last belt Z: d + h·cot(A) ≤ Z
-    if all_printed or z_end is None:
-        out.append(f'<path d="{shape}" fill="{COL["printed"]}"/>')
-    else:
-        hh = h_max * 1.2
-        clip = [(X(d0 - 1e4), Y(0)), (X(z_end), Y(0)), (X(z_end - hh * cot), Y(hh)), (X(d0 - 1e4), Y(hh))]
-        out.append('<defs><clipPath id="printed"><path d="M' +
-                   "L".join(f"{x:.1f},{y:.1f}" for x, y in clip) + 'Z"/></clipPath></defs>')
-        out.append(f'<path d="{shape}" fill="{COL["piece"]}"/>')
-        out.append(f'<path d="{shape}" fill="{COL["printed"]}" clip-path="url(#printed)"/>')
+    out.append(f'<path d="{shape}" fill="{COL["printed"]}"/>')
     out.append(f'<line x1="{PAD_L - 20}" y1="{belt_y:.1f}" x2="{W - PAD_R + 20}" y2="{belt_y:.1f}" '
                f'stroke="{COL["belt"]}" stroke-width="3"/>')
 
@@ -120,15 +151,13 @@ def side_view_svg(piece: dict, pauses: list, z_end, all_printed: bool) -> str:
         out.append(f'<text x="{tx:.1f}" y="{y + dy}" fill="{color}" text-anchor="{anchor}" '
                    f'font-weight="600">{html.escape(text)}</text>')
 
-    dim(0, d1, COL["dim"], f"total {d1 - d0:.0f} mm")
+    dim(0, d1, COL["dim"], f"{'printed' if cut else 'total'} {d1 - d0:.0f} mm")
     for i, p in enumerate(marked, 1):
         z = p["z"]
         hh = h_max * 1.1
         xa, ya, xb, yb = X(z), Y(0), X(z - hh * cot), Y(hh)
         out.append(f'<line x1="{xa:.1f}" y1="{ya:.1f}" x2="{xb:.1f}" y2="{yb:.1f}" '
                    f'stroke="{COL["pause"]}" stroke-width="2"/>')
-        out.append(f'<text x="{xb:.1f}" y="{yb - 6 - (i % 2) * 14:.1f}" fill="{COL["pause"]}" '
-                   f'text-anchor="middle" font-weight="700">P{i}</text>')
         pct = f" · {p['pct']:.1f}%" if p.get("pct") is not None else ""
         dim(i, max(z, d0), COL["pause"], f"P{i}: {z - d0:.0f} mm{pct}")
     out.append("</svg>")
@@ -138,14 +167,15 @@ def side_view_svg(piece: dict, pauses: list, z_end, all_printed: bool) -> str:
 def report_html(label: str, job: dict, svg: str) -> str:
     """job = the ESP32 job block (+ "file" as the file name)."""
     e = html.escape
+    name = job["file"].rsplit("/", 1)[-1]  # without the 0:/gcodes/... folders
     start, end = job.get("start"), job.get("end")
     total = end - start if start and end else None
     paused = job.get("paused_s") or 0
     ext = job.get("extruded_mm")
     pauses = job.get("pauses") or []
     rows = [
-        ("Start", fmt_dt(start) + (" (log started mid-print)" if job.get("mid_print") else "")),
-        ("End", f"{fmt_dt(end)} · {job.get('result') or '—'}"),
+        ("Start", fmt_dt(start)),
+        ("End", fmt_dt(end)),
         ("Job duration", fmt_dur(total)),
         ("Printing time", fmt_dur(total - paused) if total is not None else "—"),
         ("Total pause time", f"{fmt_dur(paused)} ({len(pauses)} pause{'s' * (len(pauses) != 1)})"),
@@ -161,13 +191,11 @@ def report_html(label: str, job: dict, svg: str) -> str:
         for i, p in enumerate(pauses, 1))
     ptable = ("<h2>Pauses</h2><table class='p'><tr><th>#</th><th>At</th><th>Lasted</th><th>Job %</th>"
               f"<th>Duet message</th></tr>{prow}</table>") if pauses else ""
-    image = (f"<h2>Part</h2><figure>{svg}<figcaption>Side view (belt along the bottom). Orange = printed; "
-             "red lines = the gantry plane at each pause, with its distance from the first printed "
-             "end and the job %.</figcaption></figure>") if svg else "<p><i>Part image not available.</i></p>"
+    image = f"<h2>Part</h2><figure>{svg}</figure>" if svg else "<p><i>Part image not available.</i></p>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="job-key" content="{e(job.get('key') or '')}">
-<title>Report · {e(job['file'])}</title>
+<title>Report · {e(name)}</title>
 <style>
   body {{ font: 14px/1.45 system-ui, "Segoe UI", sans-serif; color: #20262d; max-width: 980px; margin: 24px auto; padding: 0 16px; }}
   h1 {{ font-size: 1.3rem; margin: 0; word-break: break-word; }}
@@ -178,9 +206,8 @@ def report_html(label: str, job: dict, svg: str) -> str:
   th {{ color: #6b7785; font-weight: 600; }}
   table.p td:first-child {{ color: #e03131; font-weight: 700; }}
   figure {{ margin: 0; }} svg {{ max-width: 100%; height: auto; }}
-  figcaption {{ color: #6b7785; font-size: .85rem; margin-top: 4px; }}
 </style></head><body>
-<h1>{e(job['file'])}</h1>
+<h1>{e(name)}</h1>
 <div class="sub">{e(label)}</div>
 <table>{table}</table>
 {image}
@@ -194,7 +221,7 @@ def write_report(reports: Path, label: str, job: dict, piece: dict | None) -> Pa
     path. Name from the job-log base "p1_243_<date>_<job>"."""
     svg = ""
     if piece:
-        svg = side_view_svg(piece, job.get("pauses") or [], job.get("z"), job.get("result") == "finished")
+        svg = side_view_svg(piece, job.get("pauses") or [], job_cut_z(piece, job))
     reports.mkdir(parents=True, exist_ok=True)
     parts = job["base"].split("_", 2)  # ["p1", "243", "<date>_<job>"]
     base = f"{parts[2]}_{parts[0]}" if len(parts) == 3 else job["base"]

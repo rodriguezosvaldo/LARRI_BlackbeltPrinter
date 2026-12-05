@@ -91,6 +91,7 @@ backups: dict = {}  # printer key -> backup.Monitor while its ESP32 is offline (
 report_lock = threading.Lock()
 report_index: dict = {}  # job key -> report file name
 reporting: set = set()   # job keys whose report is being written
+cut_cache: dict = {}     # ESP32 job key -> (piece id, report.job_cut_z: last printed G-code Z or None)
 
 
 def history_for(part: str) -> dict | None:
@@ -227,6 +228,7 @@ def backup_view(mon) -> dict:
 def finished_view(ej: dict) -> dict:
     """The ESP32's ended job, in job_view's shape where the page / update_piece need it."""
     path = ej.get("file") or ""
+    cut = cut_cache.get(ej.get("key"))
     with report_lock:
         rep_file = report_index.get(ej.get("key"))
     return {
@@ -239,7 +241,9 @@ def finished_view(ej: dict) -> dict:
         "end": ej.get("end"),
         "result": ej.get("result"),
         "percent": ej.get("percent"),
-        "z": ej.get("z"),  # last belt Z of the job: frozen piece position
+        # frozen piece position: the last printed layer (job % < 99.5: cancelled / stopped part way,
+        # see update_cut), else the last belt Z of the job (which includes belt moves after a cancel)
+        "z": cut[1] if cut and cut[1] is not None and cut[0] == piece_id_of(ej) else ej.get("z"),
         "paused_s": ej.get("paused_s"),
         "extruded_mm": ej.get("extruded_mm"),
         "report": f"/reports/{urllib.parse.quote(rep_file)}" if rep_file else None,
@@ -303,6 +307,10 @@ def poll_esp(key: str) -> None:
                 update_piece(key, job)
             except Exception as e:  # never let one bad poll stop this printer's thread
                 print(f"[{key}] update_piece error: {e!r}")
+        try:
+            update_cut(key)
+        except Exception as e:
+            print(f"[{key}] cut error: {e!r}")
         try:
             check_report(key)
         except Exception as e:  # never let a report stop this printer's thread
@@ -406,6 +414,32 @@ def find_model(job: dict) -> tuple[str | None, dict]:
 def piece_id(job: dict) -> str:
     raw = f"{job['path']}|{job['size']}|{job.get('last_modified')}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def piece_id_of(ej: dict) -> str:
+    """piece_id of an ESP32 job block (file instead of path)."""
+    return piece_id({"path": ej.get("file") or "", "size": ej.get("size") or 0,
+                     "last_modified": ej.get("last_modified")})
+
+
+def update_cut(key: str) -> None:
+    """Once per ended ESP32 job, when its piece is ready: cut_cache[job key] = report.job_cut_z, so
+    the finished view freezes the piece where the job stopped (like the report)."""
+    with lock:
+        ej = state[key].get("esp_job")
+        piece = state[key]["piece"]
+        data = pieces.get(key)
+    if not ej or not ej.get("end") or not ej.get("key"):
+        return
+    pid = piece_id_of(ej)
+    if cut_cache.get(ej["key"], (None,))[0] == pid or piece.get("id") != pid or not data:
+        return
+    z = report.job_cut_z(json.loads(gzip.decompress(data)), ej)
+    with lock:
+        cut_cache[ej["key"]] = (pid, z)
+        refresh_job(key)
+    if z is not None:
+        print(f"[{key}] job ended part way: piece shown up to Z {z:.1f}")
 
 
 def set_piece(key: str, **kw) -> None:

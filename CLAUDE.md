@@ -187,11 +187,13 @@ Duet job, or the ended one) and `state[key].finished` (`finished_view`: the ende
 or, while the backup monitor runs, a stale running job log with `result` null) until a new job
 starts; `poll_esp` passes `finished` to `update_piece` so the piece stays. The page draws `pauses` in the
 Part view only (`Viewer.setPauses`: red copies of the gantry plane + `dimension()`), freezes the
-piece at `finished.z` and shows a "Job finished/cancelled" tag + Report link. `check_report`
+piece at `finished.z` (= `report.job_cut_z` once the piece is loaded, `update_cut` / `cut_cache`: the
+last printed layer when the job stopped below 99.5%, else the job's last belt Z) and shows a "Job finished/cancelled" tag + Report link. `check_report`
 (from `poll_esp`) writes `logs/reports/<date>_<job>_<p1|p2>.html` (from `base`) once per ESP32 job `key`
 (`logs/reports/.index.json`) when the piece is ready (without the image if the G-code can't be
-read), via `twin/report.py` (table + SVG side view: top silhouette per belt bin, printed part
-clipped at the last Z, pause lines tilted at the gantry angle; `python twin/report.py
+read), via `twin/report.py` (table + SVG side view: top silhouette per belt bin of only the printed
+layers (`printed_z`: cut by job % < 99.5 via outer-wall length, not the last belt Z, which includes belt moves after a
+cancel), pause lines tilted at the gantry angle; job name without folders, Start/End date and time only; `python twin/report.py
 <cache.json.gz> [dir]` writes a test report). Served at `/reports/<file>`.
 `web/flow.html` + `flow.js` (static, no API): animated data-flow diagram (who asks whom, timings
 from `config.h` / `pclog.cpp` / `twin_server.py`); `NODES`/`FLOWS`/`STORIES` are hand-written —
