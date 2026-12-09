@@ -8,6 +8,8 @@ belt Z) and serves twin/web/. It doesn't poll the Duets: one source of truth, le
     GET /api/piece/<p1|p2>   the current job's piece (outer-wall toolpath from the G-code, see gcode.py)
     GET /models/<file>       STL files from twin/models/ (shown instead of the toolpath when one matches)
     GET /reports/<file>      job reports from logs/reports/ (report.py)
+    GET /api/records         all jobs from logs/jobs.db (jobs_db.py, read only) + report links
+    GET /api/records.csv     the same as CSV (records.html "Export CSV")
 
 The G-code of a new job is downloaded once from the Duet (rr_download, ~2 min for 30 MB) and the
 reduced piece is cached in twin/cache/. Nothing is ever sent to the printers besides GETs.
@@ -44,6 +46,7 @@ import report
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from log_server import HISTORY_FILE, LOG_DIR, part_name  # noqa: E402  (same part rule as the CSV)
 import backup_monitor as backup  # noqa: E402  (ESP32 watchdog)
+import jobs_db  # noqa: E402  (Records tab, read only)
 
 PORT = int(os.getenv("TWIN_PORT", "5053"))
 PRINTERS = {
@@ -532,6 +535,23 @@ def write_report(key: str, ej: dict, data: bytes | None) -> None:
             reporting.discard(jk)
 
 
+# ============================ Records (jobs database) ============================
+def read_records() -> list[dict]:
+    """Jobs from logs/jobs.db (written by log_server.py), with their report link if any."""
+    if not jobs_db.DB_FILE.exists():
+        return []
+    conn = jobs_db.connect(readonly=True)
+    try:
+        jobs = jobs_db.read_jobs(conn)
+    finally:
+        conn.close()
+    with report_lock:
+        for j in jobs:
+            rep = report_index.get(j["key"])
+            j["report"] = f"/reports/{rep}" if rep else None
+    return jobs
+
+
 # ============================ HTTP ============================
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code: int, body: bytes, ctype: str, gz: bool = False) -> None:
@@ -565,6 +585,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, data, "application/json", gz=True)
             else:
                 self._send(200, gzip.decompress(data), "application/json")
+        elif path in ("/api/records", "/api/records.csv"):
+            try:
+                jobs = read_records()
+            except Exception as e:  # sqlite3.Error, a locked or damaged file: show it on the page
+                self._send(500, f"jobs.db: {e}".encode(), "text/plain; charset=utf-8")
+                return
+            if path.endswith(".csv"):
+                buf = io.StringIO()
+                jobs_db.write_csv(jobs, buf)
+                self._send(200, ("﻿" + buf.getvalue()).encode(), "text/csv; charset=utf-8")
+            else:
+                body = json.dumps({"now": time.time(), "complete_pct": jobs_db.COMPLETE_PCT,
+                                   "jobs": jobs}).encode()
+                self._send(200, body, "application/json")
         elif path.startswith("/models/"):
             name = path[len("/models/"):]
             if not SAFE_NAME.match(name):

@@ -83,7 +83,7 @@ for (const p of [2, 1]) {
     when: "on event + every minute",
     label: "job log · weights", ...lab(400, 382, "middle"), pts: pts([300, 390], [500, 390]),
     title: "Logs to the PC",
-    detail: "Job events (start, pause, end, filament used), Duet messages and spool weights. Weights are buffered while the PC is off." });
+    detail: "Job events (start, pause, end, filament used), Duet messages and spool weights. Weights are buffered while the PC is off. Also one job record when a job starts and one when it ends (times, pauses, filament, %), for the jobs database." });
   addFlow({ id: `${k}-esp-boot`, a: esp, b: "logsrv", kind: "pull", cat: "logs", period: null,
     when: "on boot", label: "history at start-up", ...lab(400, 432, "middle"),
     pts: pts([300, 414], [500, 414]),
@@ -114,7 +114,7 @@ addFlow({ id: "twin-ntfy", a: "twin", b: "ntfy", kind: "push", cat: "alert", per
 addNode("twin", 600, 90, "twin", "var(--c-gcode)", "Digital Twin", "PC · port 5053",
   "Live 3D view of both printers. Read-only: requests data, never sends commands.");
 addNode("logs", 600, 250, "folder", "var(--c-logs)", "logs/ folder", "files on the PC",
-  "Job logs, printer messages, spool-weight CSVs and print-time history.");
+  "Job logs, printer messages, spool-weight CSVs, print-time history and the jobs database (jobs.db).");
 addNode("logsrv", 600, 400, "server", "var(--c-logs)", "Log Server", "PC · port 5052",
   "Receives the ESP32 logs and writes them to <b>logs/</b>. Optional: alerts work without it.");
 addNode("ntfy", 600, 590, "cloud", "var(--c-alert)", "ntfy.sh", "internet service",
@@ -130,12 +130,12 @@ addFlow({ id: "log-files", a: "logsrv", b: "logs", kind: "push", cat: "logs", pe
   when: "on each log", label: "saves files", lx: 612, ly: 330, anchor: "start",
   pts: [[600, 368], [600, 282]],
   title: "Writing logs",
-  detail: "One log per print, messages, weight CSVs, print-time history." });
+  detail: "One log per print, messages, weight CSVs, print-time history, and the jobs database (logs/jobs.db: one row per job, with its part number)." });
 addFlow({ id: "files-twin", a: "twin", b: "logs", kind: "pull", cat: "logs", period: null,
   when: "on new job", label: "past print times", lx: 612, ly: 175, anchor: "start",
   pts: [[600, 122], [600, 218]],
-  title: "Print-time history",
-  detail: "Average time of the same part, used for the “historic end” estimate." });
+  title: "Print-time history & records",
+  detail: "Average time of the same part, used for the “historic end” estimate. The Records page reads the jobs database (read only) when it is opened, and every minute while open." });
 addFlow({ id: "twin-report", a: "twin", b: "logs", kind: "push", cat: "logs", period: null,
   when: "when a job ends", label: "job report", lx: 588, ly: 175, anchor: "end",
   pts: [[576, 122], [576, 218]],

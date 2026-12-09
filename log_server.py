@@ -9,6 +9,10 @@ here, written to logs/ in the same format the old alarm.py / spool_monitor.py us
     POST /history      {"printer", "key", "job", "start", "end", "paused"}
                                                  -> one row of logs/print_time_history.csv
                                                     (completed prints only)
+    POST /record       {"printer", "key", "job", "start", "end", "result", "paused_s",
+                        "extruded_mm", "filament_mm", "percent", "mid_print", "pauses"}
+                                                 -> logs/jobs.db (jobs_db.py), once when a job
+                                                    starts (end null) and once when it ends
     POST /reply        {"slug", "line"}          -> logs/replies_<slug>.jsonl
     POST /cells        {"printer", "rows": [[unix, cell1, cell2], ...]}
                                                  -> logs/load_cells/<printer>_<date>.csv
@@ -22,12 +26,15 @@ import csv
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+import jobs_db
 
 PORT = int(os.getenv("LOG_SERVER_PORT", "5052"))
 LOG_DIR = Path(__file__).resolve().parent / "logs"  # gitignored
@@ -151,6 +158,18 @@ def write_history(data: dict) -> None:
     print(f"[history] {printer} {row[2]}: {days}d {hours}h {minutes}m")
 
 
+# ============================ Jobs database ============================
+def write_record(data: dict) -> None:
+    try:
+        with lock:
+            res = jobs_db.insert_record(data)
+    except sqlite3.Error as e:
+        raise OSError(f"jobs.db: {e}") from e  # -> 500: the ESP32 retries
+    state = res["result"] or "running"
+    pn = "" if res["part_number"] is None else f" part {res['part_number']}"
+    print(f"[record] {data['printer']} #{res['id']} {jobs_db.job_stem(data['job'])}: {state}{pn}")
+
+
 # ============================ Load-cell CSV ============================
 def cell_path(printer: str, day: datetime) -> Path:
     return CELL_DIR / f"{printer}_{day:%Y-%m-%d}.csv"
@@ -216,7 +235,7 @@ def recent_cells(printer: str, seconds: float) -> str:
 
 # ============================ HTTP ============================
 POST_ROUTES = {"/job": write_job, "/history": write_history, "/reply": write_reply,
-               "/cells": write_cells}
+               "/cells": write_cells, "/record": write_record}
 
 
 class Handler(BaseHTTPRequestHandler):

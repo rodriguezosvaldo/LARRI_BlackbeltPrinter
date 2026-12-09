@@ -22,7 +22,7 @@ const unsigned long CELLS_SEND_MS = 60000;   // send readings once a minute
 const unsigned long RETRY_MS = 30000;        // after a failed request
 
 struct Event {
-  const char* path;  // "/job", "/history" or "/reply"
+  const char* path;  // "/job", "/history", "/record" or "/reply"
   String body;       // JSON
 };
 struct Row {
@@ -95,6 +95,11 @@ void pclogHistory(const String& key, const String& job, uint32_t start, uint32_t
   doc["end"] = end;
   doc["paused"] = paused;
   addEvent("/history", doc);
+}
+
+void pclogRecord(JsonDocument& doc) {
+  doc["printer"] = PRINTER_KEY;
+  addEvent("/record", doc);
 }
 
 void pclogReply(const String& line) {

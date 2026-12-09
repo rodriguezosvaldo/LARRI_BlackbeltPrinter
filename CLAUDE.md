@@ -14,7 +14,8 @@ the PC only stores logs (and, from the twin, sends the printer alerts while an E
    HX711), spool monitor (port of `spool_monitor.py`: live rate, time left, low-filament alert)
    and the web dashboard.
 2. **`log_server.py`** — PC log receiver (stdlib only, port 5052): the ESP32s POST job-log lines,
-   printer replies and load-cell rows; written to `logs/` in the old formats.
+   printer replies and load-cell rows; written to `logs/` in the old formats. Also `POST /record`
+   → **`jobs_db.py`** (SQLite `logs/jobs.db`, see below).
 3. **`twin/`** — read-only digital twin web app on the PC (stdlib only, port 5053), see below.
 4. **`backup_monitor.py`** — `Monitor(key)`: port of `printer.cpp`'s ntfy alerts for one
    printer (no Filament Low, no job logs), `start()`/`stop()` threads, `snapshot()` (its last
@@ -90,6 +91,9 @@ slow/offline PC or ntfy never delays polling or the web page.
     and maps `key` (base + start unix) to it. Extruded length = sum of positive
     `job.rawExtrusion` deltas. A new job also sends the "Print Started" ntfy, skipped on the
     first job read after boot (`jobPolled`) so a print already running isn't announced.
+  - **Job records** (`jobRecord` → `pclogRecord` → `POST /record`, same ordered queue): the
+    `jobLogJson` object (= `printer.job_log`) + `job` + `printer`, sent after the job's first read
+    (`recordSent`, end null = running) and again in `jobLogEnd` for every result.
   - **Pauses / last job**: each pause is stored in `jobLog.pauses` (time, belt Z if `jobZValid`,
     % = `rawExtrusion` / `job.file.filament`, duration, reason; max `MAX_PAUSES`) and written to
     the `PAUSE` line as `Z <mm> mm  <pct>%`. `publishJob` copies `jobLog` to `sharedJob` (under
@@ -152,6 +156,27 @@ match. mDNS names: `bb-p1.local`, `bb-p2.local`. Cells are named `p1_cell1`/`p1_
 `jobLogEnd` only if `finished` and `rawExtrusion` ≥ 95% of `job.file.filament`, so prints
 resumed mid-file are left out; `part_name()` = capitalized words after the `35_09_3DXTECH_V_`
 prefix, before ` - `/a number/a lowercase word, joined by `_`; duplicates skipped by `key`). Names are validated with `SAFE_NAME`. `logs/` is gitignored.
+`POST /record` → `jobs_db.insert_record` under `lock` (sqlite errors → 500 so the ESP32 retries).
+
+## `jobs_db.py` (jobs database)
+
+Only module that knows the schema (`SCHEMA`, `PRAGMA user_version` = `SCHEMA_VERSION`: bump it
+and migrate when changing a table). `logs/jobs.db` (`JOBS_DB` env = another file, for tests), WAL.
+Table `jobs`, one row per job, raw values (unix s, s, mm); view `jobs_view` adds
+`job_duration_s` (`duration_s` if set, else end − start) and `printing_s` (− `paused_s`).
+`insert_record`: upsert by `key`, or the same printer + job name with a running row or a start
+within `MATCH_START_S` (ESP32 reboot: new key, start shifted by the pauses `job.duration` leaves
+out; the earliest start is kept); missing values never erase stored ones; a running record for a
+closed row is ignored; other running rows of that printer → `review` ("end record not received").
+`result`/`part_number` are decided once, on the first final record: `classify` = completed
+(Duet `finished` and `percent` ≥ `COMPLETE_PCT` 99.0 → `max(FIRST_NEW_PART 37, max + 1)`),
+cancelled (0), review (percent unknown, NULL); `duet_result` keeps the Duet's word. `part_code`:
+`PART_CODES`, longest first (`Roof_Slant_Mirror_Mirror` = old name of RS). CLI: `list`,
+`set-part`, `set-note`, `export`, `import-xlsx` (`logs/Print LOg.xlsx` via zipfile/xml: only
+completed rows (number + listed code + end date, or no dates at all); not cancelled in notes,
+`PRINT ERROR`, started-never-ended, SM/B2/X; a duplicated number keeps the row with an end;
+matched to `logs/old logs/` by printer + start (else end) within 1 h for pauses, filament, exact
+end; key `xlsx|<printer>|row<n>`, re-runnable).
 
 ## `twin/` (digital twin)
 
@@ -193,6 +218,10 @@ piece at `finished.z` and shows a "Job finished/cancelled" tag + Report link. `c
 read), via `twin/report.py` (table + SVG side view: top silhouette per belt bin, printed part
 clipped at the last Z, pause lines tilted at the gantry angle; `python twin/report.py
 <cache.json.gz> [dir]` writes a test report). Served at `/reports/<file>`.
+**Records:** `GET /api/records` (`read_records`: `jobs_db.connect(readonly=True)` + `report` link
+from `report_index` by the same key; the twin never writes the database) and `/api/records.csv`
+(`jobs_db.write_csv`); `web/records.html` + `records.js` (client-side filters/sort, per-part
+averages of completed jobs, reload every 60 s), linked from the headers of `index.html` and `flow.html`.
 `web/flow.html` + `flow.js` (static, no API): animated data-flow diagram (who asks whom, timings
 from `config.h` / `pclog.cpp` / `twin_server.py`); `NODES`/`FLOWS`/`STORIES` are hand-written —
 update them when a poll period or a request between devices changes. `#story-N` opens a story.

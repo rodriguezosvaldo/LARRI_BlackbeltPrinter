@@ -17,13 +17,15 @@ is still in the repo for reference but is not run.
 |------|--------------|---------|
 | [`load cel/hx711/`](load%20cel/hx711/) | Printer monitor + ntfy alerts + job logs, load cells, time left per spool, web dashboard | One ESP32 per printer |
 | [`backup_monitor.py`](backup_monitor.py) | Printer alerts from the PC while an ESP32 is offline (started by the twin, or by hand) | PC (when needed) |
-| [`log_server.py`](log_server.py) | Receives the ESP32s' job logs, replies and load-cell CSVs into `logs/` | PC (optional) |
+| [`log_server.py`](log_server.py) | Receives the ESP32s' job logs, replies and load-cell CSVs into `logs/`, and the job records into the jobs database | PC (optional) |
+| [`jobs_db.py`](jobs_db.py) | Jobs database (`logs/jobs.db`, SQLite): one row per job with its part number; manual fixes, CSV export, historic import | PC |
 | [`twin/`](twin/) | Digital twin (read only): 3D view of the piece being printed, printed length, job %, time left and spools of both printers | PC (optional) |
 | [`config.g/`](config.g/), [`macros/`](macros/) | RepRapFirmware config and macros stored on each printer's SD card (reference copies) | Duet 3 board |
 
 ```
 BB_printer/
 ├── log_server.py            # PC log receiver for the ESP32s (stdlib only)
+├── jobs_db.py               # jobs database (logs/jobs.db): schema, rules, CLI
 ├── run_log_server.bat       # Windows launcher
 ├── twin/                    # digital twin web app for both printers (stdlib only)
 ├── run_twin.bat             # Windows launcher for the twin
@@ -167,7 +169,34 @@ The ESP32s send to it (same files as before, in `logs/`):
 - one log per print: `p1_243_<date>_<job>.log` with START, every PAUSE (with the belt Z and
   job %)/RESUME, FILAMENT CONSUMED and END,
 - printer messages: `replies_<printer-ip>.jsonl`,
-- load-cell readings every 2 s: `load_cells/<p1|p2>_<date>.csv` (sent once a minute).
+- load-cell readings every 2 s: `load_cells/<p1|p2>_<date>.csv` (sent once a minute),
+- one job record when a job starts and one when it ends → `jobs.db` (below).
+
+#### Jobs database (`logs/jobs.db`)
+
+One row per job: printer, part number, part (TB, BB, SC, LC, RS, RM, from the job name), start,
+end, job duration, printing time (pauses removed), total pause time and each pause, filament
+consumed, job % and result. Shown in the twin's **Records** page. The `.log` files and
+`print_time_history.csv` are still written as before.
+
+- **Part numbers:** a job the Duet reports as finished with job % ≥ 99.0 is *completed* and gets
+  the next part number (from 37). Anything else is *cancelled* (part number 0), including a
+  "finished" job below 99 %. Without a job % (G-code without a filament total) it is left *to
+  review* with no part number. A number is never changed afterwards except by hand.
+- **Manual fixes** (e.g. a part that reached 100 % but came out bad):
+
+  ```bash
+  python jobs_db.py list                  # all jobs with their id
+  python jobs_db.py set-part <id> 0       # 0 = cancelled, > 0 = completed with that number
+  python jobs_db.py set-note <id> "warped, layer split at 40 %"
+  python jobs_db.py export jobs.csv       # CSV for Excel (also "Export CSV" in Records)
+  ```
+
+- **History:** `python jobs_db.py import-xlsx` loads the completed prints (part numbers 1–36)
+  from `logs/Print LOg.xlsx`, completed with pauses and filament from `logs/old logs/`. It can be
+  run again (rows are updated, not duplicated) and prints what it imported and skipped.
+- A ⚠ in Records = the ESP32 restarted during that job: its pauses and filament before the
+  restart are missing.
 
 If the PC is off, alerts and the dashboard keep working; the ESP32 keeps the logs in RAM and
 sends them later (load-cell rows: up to 2 h on P1, 1 h on P2). At boot the ESP32 reloads the
@@ -222,6 +251,9 @@ card shows "no data from the Duet since hh:mm" instead of the old state.
 
 - **Data flow** (`/flow.html`, link at the top of the twin): animated diagram of who asks whom
   and how often, with step-by-step stories (print starts, pauses, spool low, ...).
+- **Records** (`/records.html`, link at the top of the twin): every job of the jobs database
+  (`logs/jobs.db`, read only): filters by printer, part, result, dates and text, sortable
+  columns, averages per part over the completed jobs, report links and "Export CSV".
 
 Printer and ESP32 addresses are at the top of `twin/twin_server.py` (or `TWIN_P1_DUET`,
 `TWIN_P1_ESP`, ... environment variables).

@@ -25,6 +25,7 @@
   .flowbtn i { width: 6px; height: 6px; border-radius: 50%; background: #46d9c8; animation: flow-dot 2.6s ease-in-out infinite; }
   @keyframes flow-dot { 50% { opacity: .25; transform: scale(.6); } }
   @media (prefers-reduced-motion: reduce) { .flowbtn i { animation: none; } }
+  .flowbtn.recbtn { margin-left: 0; }
   main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr));
          gap: 12px; padding: 6px 12px 12px; }
   /* side by side: the whole page fits the window, the 3D view takes the height left */
@@ -135,6 +136,7 @@
   <h1>BlackBelt Twin</h1>
   <span class="sub" id="updated">connecting…</span>
   <a class="flowbtn" href="flow.html"><i></i>Data flow</a>
+  <a class="flowbtn recbtn" href="records.html">Records</a>
 </header>
 <main id="printers"></main>
 

@@ -322,6 +322,7 @@ struct JobLog {
   bool startedMidPrint = false;  // job already running at boot (first job read)
   bool edgeChecked = false;  // belt Z read at least once for this job
   bool edgeWarned = false;   // "part reaching the edge" handled for this job
+  bool recordSent = false;   // "running" row sent to the PC's jobs database
 } jobLog;
 
 // Share of the G-code's filament the Duet extruded (job.rawExtrusion counts from the job start,
@@ -331,6 +332,45 @@ const double COMPLETE_MIN_FRACTION = 0.95;
 void jobWrite(const String& line) {
   Serial.printf("[job] %s\n", line.c_str());
   pclogJobLine(jobLog.key, jobLog.base, line);
+}
+
+// Job log as JSON: /api/spools printer.job_log (the twin) and the PC's jobs database (/record)
+void jobLogJson(const JobLog& j, JsonObject o) {
+  o["file"] = j.file;
+  o["size"] = j.size;
+  if (j.lastModified.length()) o["last_modified"] = j.lastModified;
+  else o["last_modified"] = nullptr;
+  o["key"] = j.key;
+  o["base"] = j.base;
+  o["start"] = (long)j.start;
+  o["mid_print"] = j.startedMidPrint;  // log started mid-print: earlier pauses unknown
+  if (j.end) o["end"] = (long)j.end; else o["end"] = nullptr;
+  if (j.result.length()) o["result"] = j.result; else o["result"] = nullptr;
+  if (j.hasSample) o["extruded_mm"] = j.extruded; else o["extruded_mm"] = nullptr;
+  if (j.needed > 0) o["filament_mm"] = j.needed; else o["filament_mm"] = nullptr;
+  if (j.hasSample && j.needed > 0) o["percent"] = min(j.lastRaw / j.needed * 100, 100.0);
+  else o["percent"] = nullptr;
+  double paused = j.pausedTotal;
+  if (j.pauseStart && !j.end && timeValid()) paused += difftime(time(nullptr), j.pauseStart);
+  o["paused_s"] = lround(paused);
+  if (j.hasZ) o["z"] = j.lastZ; else o["z"] = nullptr;
+  JsonArray ps = o["pauses"].to<JsonArray>();
+  for (const Pause& pz : j.pauses) {
+    JsonObject x = ps.add<JsonObject>();
+    x["t"] = (long)pz.t;
+    if (pz.hasZ) x["z"] = pz.z; else x["z"] = nullptr;
+    if (pz.hasPct) x["pct"] = pz.pct; else x["pct"] = nullptr;
+    if (pz.secs >= 0) x["secs"] = lround(pz.secs); else x["secs"] = nullptr;
+    x["reason"] = pz.reason;
+  }
+}
+
+// Jobs database row on the PC: once when the job starts (end null = running), once when it ends
+void jobRecord() {
+  JsonDocument doc;
+  jobLogJson(jobLog, doc.to<JsonObject>());
+  doc["job"] = jobLog.file;
+  pclogRecord(doc);
 }
 
 // "0:/gcodes/My part.gcode" -> "My part.gcode"
@@ -426,6 +466,7 @@ void jobLogEnd(JsonVariantConst job, time_t now) {
            " | paused " + fmtDuration(jobLog.pausedTotal));
   jobLog.end = now;
   jobLog.result = result;
+  jobRecord();
   bool finished = !strcmp(result, "finished");
   // Print time history (PC): only prints run from start to end
   bool complete = !jobLog.needed || !jobLog.hasSample ||
@@ -505,6 +546,10 @@ void checkJobLog(const String& status, JsonVariantConst job) {
     jobLogResume(now);
   }
   if (!job["rawExtrusion"].isNull()) jobLogSample(job["rawExtrusion"].as<double>(), now);
+  if (!jobLog.recordSent) {  // after the first read: G-code filament total and mid_print known
+    jobLog.recordSent = true;
+    jobRecord();
+  }
 }
 
 // Copy of the job log for /api/spools (the web server runs on the other core). Kept after the
@@ -658,34 +703,7 @@ void printerStatusJson(JsonObject out) {
   if (!j.start) {
     out["job_log"] = nullptr;
   } else {
-    JsonObject o = out["job_log"].to<JsonObject>();
-    o["file"] = j.file;
-    o["size"] = j.size;
-    if (j.lastModified.length()) o["last_modified"] = j.lastModified;
-    else o["last_modified"] = nullptr;
-    o["key"] = j.key;
-    o["base"] = j.base;
-    o["start"] = (long)j.start;
-    o["mid_print"] = j.startedMidPrint;  // log started mid-print: earlier pauses unknown
-    if (j.end) o["end"] = (long)j.end; else o["end"] = nullptr;
-    if (j.result.length()) o["result"] = j.result; else o["result"] = nullptr;
-    if (j.hasSample) o["extruded_mm"] = j.extruded; else o["extruded_mm"] = nullptr;
-    if (j.needed > 0) o["filament_mm"] = j.needed; else o["filament_mm"] = nullptr;
-    if (j.hasSample && j.needed > 0) o["percent"] = min(j.lastRaw / j.needed * 100, 100.0);
-    else o["percent"] = nullptr;
-    double paused = j.pausedTotal;
-    if (j.pauseStart && !j.end && timeValid()) paused += difftime(time(nullptr), j.pauseStart);
-    o["paused_s"] = lround(paused);
-    if (j.hasZ) o["z"] = j.lastZ; else o["z"] = nullptr;
-    JsonArray ps = o["pauses"].to<JsonArray>();
-    for (const Pause& pz : j.pauses) {
-      JsonObject x = ps.add<JsonObject>();
-      x["t"] = (long)pz.t;
-      if (pz.hasZ) x["z"] = pz.z; else x["z"] = nullptr;
-      if (pz.hasPct) x["pct"] = pz.pct; else x["pct"] = nullptr;
-      if (pz.secs >= 0) x["secs"] = lround(pz.secs); else x["secs"] = nullptr;
-      x["reason"] = pz.reason;
-    }
+    jobLogJson(j, out["job_log"].to<JsonObject>());
   }
   xSemaphoreGive(stateLock);
 }
