@@ -172,11 +172,8 @@ closed row is ignored; other running rows of that printer → `review` ("end rec
 (Duet `finished` and `percent` ≥ `COMPLETE_PCT` 99.0 → `max(FIRST_NEW_PART 37, max + 1)`),
 cancelled (0), review (percent unknown, NULL); `duet_result` keeps the Duet's word. `part_code`:
 `PART_CODES`, longest first (`Roof_Slant_Mirror_Mirror` = old name of RS). CLI: `list`,
-`set-part`, `set-note`, `export`, `import-xlsx` (`logs/Print LOg.xlsx` via zipfile/xml: only
-completed rows (number + listed code + end date, or no dates at all); not cancelled in notes,
-`PRINT ERROR`, started-never-ended, SM/B2/X (`XLSX_ROW_EDITS`: per-row corrections by the user, e.g. rows 57/58 B2 = BB, rows 5/7/8/9/56 completed without dates); a duplicated number keeps the row with an end;
-matched to `logs/old logs/` by printer + start (else end) within 1 h for pauses, filament, exact
-end; key `xlsx|<printer>|row<n>`, re-runnable).
+`set-part`, `set-note`, `export`. Rows with `source` = `xlsx` (key `xlsx|<printer>|row<n>`) were
+imported once from `logs/Print LOg.xlsx` + `logs/old logs/`; the importer was removed (git history).
 
 ## `twin/` (digital twin)
 

@@ -192,9 +192,8 @@ consumed, job % and result. Shown in the twin's **Records** page. The `.log` fil
   python jobs_db.py export jobs.csv       # CSV for Excel (also "Export CSV" in Records)
   ```
 
-- **History:** `python jobs_db.py import-xlsx` loads the completed prints (part numbers 1–36)
-  from `logs/Print LOg.xlsx`, completed with pauses and filament from `logs/old logs/`. It can be
-  run again (rows are updated, not duplicated) and prints what it imported and skipped.
+- **History:** the prints before the database (part numbers 1–36) were imported once from
+  `logs/Print LOg.xlsx` and `logs/old logs/`; fix them with `set-part` / `set-note`.
 - A ⚠ in Records = the ESP32 restarted during that job: its pauses and filament before the
   restart are missing.
 
