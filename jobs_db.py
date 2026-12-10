@@ -295,6 +295,11 @@ def insert_record(rec: dict) -> dict:
                 "reason = COALESCE(excluded.reason, reason)",
                 (job_id, int(pz["t"]), _num(pz.get("z")), _num(pz.get("pct")),
                  _num(pz.get("secs"), int), pz.get("reason") or None))
+        # Pause time = the stored pauses' total if larger: after an ESP32 reboot its paused_s
+        # only counts the pauses since then (the earlier ones may have been added by hand)
+        conn.execute("UPDATE jobs SET paused_s = MAX(COALESCE(paused_s, 0), "
+                     "(SELECT COALESCE(SUM(secs), 0) FROM pauses WHERE job_id = ?)) WHERE id = ?",
+                     (job_id, job_id))
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:

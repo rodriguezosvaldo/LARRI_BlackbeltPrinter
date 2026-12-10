@@ -18,6 +18,7 @@ BINS = 700            # silhouette resolution along the belt
 W, PAD_L, PAD_R = 960, 40, 40
 PAD_T = 70            # room for the pause labels above the piece
 ROW = 22              # one dimension row per pause below the belt
+COMPLETE_PCT = 99.0  # = jobs_db.COMPLETE_PCT: a "finished" job below this % is drawn cut too
 COL = {"piece": "#c9ced4", "printed": "#ff8a3d", "pause": "#e03131", "dim": "#6b7785",
        "belt": "#20262d", "text": "#20262d"}
 
@@ -194,7 +195,9 @@ def write_report(reports: Path, label: str, job: dict, piece: dict | None) -> Pa
     path. Name from the job-log base "p1_243_<date>_<job>"."""
     svg = ""
     if piece:
-        svg = side_view_svg(piece, job.get("pauses") or [], job.get("z"), job.get("result") == "finished")
+        pct = job.get("percent")
+        all_printed = job.get("result") == "finished" and (pct is None or pct >= COMPLETE_PCT)
+        svg = side_view_svg(piece, job.get("pauses") or [], job.get("z"), all_printed)
     reports.mkdir(parents=True, exist_ok=True)
     parts = job["base"].split("_", 2)  # ["p1", "243", "<date>_<job>"]
     base = f"{parts[2]}_{parts[0]}" if len(parts) == 3 else job["base"]

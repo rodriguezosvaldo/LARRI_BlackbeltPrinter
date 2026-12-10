@@ -85,15 +85,26 @@ slow/offline PC or ntfy never delays polling or the web page.
     notifies on a *transition*. Update `prev*` even when not notifying.
   - **`notifyOnce(problem, ...)` / `clearProblem()`**: for conditions that recur every poll.
     Bounded list (`MAX_NOTIFIED`), oldest key evicted first.
-  - **Job logs**: a job = `job.file.fileName` non-null; start = now − `job.duration`; ends when
+  - **Job logs**: a job = `job.file.fileName` non-null; start = now − `job.duration` −
+    `job.pauseDuration` (`duration` leaves pauses out); ends when
     `fileName` goes null or changes. Lines (START, PAUSE, RESUME, FILAMENT CONSUMED, END) go to
     `pclogJobLine(key, base, line)`; the PC picks the file name (`<base>.log`, `_2`, `_3`...)
     and maps `key` (base + start unix) to it. Extruded length = sum of positive
-    `job.rawExtrusion` deltas. A new job also sends the "Print Started" ntfy, skipped on the
+    `job.rawExtrusion` deltas. Result (`jobResult`): RRF 3.5 has no `lastFileCancelled` /
+    `lastFileAborted`, so finished = the last poll's `job.filePosition` within `FILE_END_MARGIN`
+    of `job.file.size`, else cancelled (aborted counts as cancelled); unknown position → filament
+    share. The twin's report draws the whole piece only if finished and ≥ 99 %. A new job also sends the "Print Started" ntfy, skipped on the
     first job read after boot (`jobPolled`) so a print already running isn't announced.
   - **Job records** (`jobRecord` → `pclogRecord` → `POST /record`, same ordered queue): the
     `jobLogJson` object (= `printer.job_log`) + `job` + `printer`, sent after the job's first read
-    (`recordSent`, end null = running) and again in `jobLogEnd` for every result.
+    (`recordSent`, end null = running), at each pause / resume and in `jobLogEnd` for every result.
+  - **Job log in NVS** (`jobLogSave` / `jobLogRestore`, namespace `joblog`): saved at start, first
+    record, each pause / resume and the edge alert; erased at the end (or at boot without a job).
+    On the first job read after boot, a saved log of the same Duet job (file + size +
+    lastModified, `job.duration` not lower than saved, start within 30 min of now − duration −
+    pauseDuration) is restored: same key/start, pauses, filament (next `rawExtrusion` delta covers
+    the gap), edge state; `RESTART` job-log line, no "Print Started". Survives reboots, OTA and USB
+    flashing (not `pio run -t erase`).
   - **Pauses / last job**: each pause is stored in `jobLog.pauses` (time, belt Z if `jobZValid`,
     % = `rawExtrusion` / `job.file.filament`, duration, reason; max `MAX_PAUSES`) and written to
     the `PAUSE` line as `Z <mm> mm  <pct>%`. `publishJob` copies `jobLog` to `sharedJob` (under
