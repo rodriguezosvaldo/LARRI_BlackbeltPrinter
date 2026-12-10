@@ -3,11 +3,10 @@
 
 const REFRESH_MS = 60000;
 const PRINTER = { p1: "P1", p2: "P2" };
-const PART_NAMES = { TB: "Top Brace", BB: "Bottom Brace", SC: "Short Side Column", LC: "Column",
-                     RS: "Roof Slant", RM: "Roof Slant Mirror" };
 const $ = (id) => document.getElementById(id);
 
 let jobs = [];
+let partNames = {};  // code -> name, from the parts table (jobs_view.part_name)
 let serverNow = Date.now() / 1000;
 let sort = { key: "start", asc: false };
 
@@ -45,7 +44,7 @@ const COLS = [
     html: (j) => (j.part_number == null ? '<span class="muted">—</span>' : j.part_number) },
   { key: "printer", label: "Printer", val: (j) => j.printer, html: (j) => PRINTER[j.printer] || esc(j.printer) },
   { key: "part", label: "Part", val: (j) => j.part,
-    html: (j) => `<span title="${esc(PART_NAMES[j.part] || "")}${j.job_name ? "\n" + esc(j.job_name) : ""}">${esc(j.part || "?")}</span>` },
+    html: (j) => `<span title="${esc(j.part_name || "")}${j.job_name ? "\n" + esc(j.job_name) : ""}">${esc(j.part || "?")}</span>` },
   { key: "start", label: "Start", val: (j) => j.start ?? j.end, html: (j) => fmtTime(j.start) },
   { key: "end", label: "End", val: (j) => j.end, html: (j) => fmtTime(j.end) },
   { key: "duration", label: "Job duration", num: true, val: duration, html: (j) => fmtDur(duration(j)) },
@@ -125,7 +124,7 @@ function renderTiles(list) {
     const pt = avg(js.map(printing).filter((v) => v != null && v > 0));
     const pa = avg(js.map((j) => j.paused_s).filter((v) => v != null));
     const fil = avg(js.map((j) => j.extruded_mm).filter((v) => v != null));
-    return `<div class="tile"><div class="k">${esc(p)} <small>${esc(PART_NAMES[p] || "")}</small></div>
+    return `<div class="tile"><div class="k">${esc(p)} <small>${esc(partNames[p] || "")}</small></div>
       <div class="v">${js.length} completed</div>
       <div class="v">avg printing ${fmtDur(pt)}</div>
       <div class="v">avg pauses ${fmtDur(pa)}</div>
@@ -149,7 +148,7 @@ function fillParts() {
   const sel = $("f-part"), cur = sel.value;
   const parts = [...new Set(jobs.map((j) => j.part).filter(Boolean))].sort();
   sel.innerHTML = '<option value="">all</option>' +
-    parts.map((p) => `<option value="${esc(p)}">${esc(p)}${PART_NAMES[p] ? " · " + PART_NAMES[p] : ""}</option>`).join("");
+    parts.map((p) => `<option value="${esc(p)}">${esc(p)}${partNames[p] ? " · " + partNames[p] : ""}</option>`).join("");
   sel.value = parts.includes(cur) ? cur : "";
 }
 
@@ -159,6 +158,7 @@ async function load() {
     if (!r.ok) throw new Error(await r.text());
     const data = await r.json();
     jobs = data.jobs;
+    partNames = Object.fromEntries(jobs.filter((j) => j.part).map((j) => [j.part, j.part_name]));
     serverNow = data.now;
     fillParts();
     render();

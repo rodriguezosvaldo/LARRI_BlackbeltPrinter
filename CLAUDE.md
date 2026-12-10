@@ -161,18 +161,24 @@ prefix, before ` - `/a number/a lowercase word, joined by `_`; duplicates skippe
 ## `jobs_db.py` (jobs database)
 
 Only module that knows the schema (`SCHEMA`, `PRAGMA user_version` = `SCHEMA_VERSION`: bump it
-and migrate when changing a table). `logs/jobs.db` (`JOBS_DB` env = another file, for tests), WAL.
-Table `jobs`, one row per job, raw values (unix s, s, mm); view `jobs_view` adds
-`job_duration_s` (`duration_s` if set, else end − start) and `printing_s` (− `paused_s`).
+and add a `MIGRATE_V<n>` run by `_migrate` in one transaction). `logs/jobs.db` (`JOBS_DB` env =
+another file, for tests), WAL, `foreign_keys=ON`. Schema v2: `jobs` (one row per job, raw values:
+unix s, s, mm; `CHECK`s on printer/result/duet_result), `pauses` (`job_id` + `t` key: t, z, pct,
+secs, reason), `parts` (code, name) and `part_names` (G-code names → part code); view
+`jobs_view` adds `part_name`, `job_duration_s` (`duration_s` if set, else end − start) and
+`printing_s` (− `paused_s`). `read_jobs` gives each job its `pauses` list (same shape as the
+ESP32's).
 `insert_record`: upsert by `key`, or the same printer + job name with a running row or a start
 within `MATCH_START_S` (ESP32 reboot: new key, start shifted by the pauses `job.duration` leaves
 out; the earliest start is kept); missing values never erase stored ones; a running record for a
-closed row is ignored; other running rows of that printer → `review` ("end record not received").
+closed row is ignored; other running rows of that printer → `review` ("end record not received");
+pauses are merged by `t` (a record after an ESP32 reboot only has the new ones).
 `result`/`part_number` are decided once, on the first final record: `classify` = completed
 (Duet `finished` and `percent` ≥ `COMPLETE_PCT` 99.0 → `max(FIRST_NEW_PART 37, max + 1)`),
 cancelled (0), review (percent unknown, NULL); `duet_result` keeps the Duet's word. `part_code`:
-`PART_CODES`, longest first (`Roof_Slant_Mirror_Mirror` = old name of RS). CLI: `list`,
-`set-part`, `set-note`, `export`. Rows with `source` = `xlsx` (key `xlsx|<printer>|row<n>`) were
+`part_names`, longest first (`Roof_Slant_Mirror_Mirror` = old name of RS), NULL if none matches;
+a new part = `add-part`, no code change. CLI: `list`, `set-part`, `set-note`, `export`, `parts`,
+`add-part`. Rows with key `xlsx|<printer>|row<n>` were
 imported once from `logs/Print LOg.xlsx` + `logs/old logs/`; the importer was removed (git history).
 
 ## `twin/` (digital twin)

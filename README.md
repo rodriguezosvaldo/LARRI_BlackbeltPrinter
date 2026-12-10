@@ -190,6 +190,8 @@ consumed, job % and result. Shown in the twin's **Records** page. The `.log` fil
   python jobs_db.py set-part <id> 0       # 0 = cancelled, > 0 = completed with that number
   python jobs_db.py set-note <id> "warped, layer split at 40 %"
   python jobs_db.py export jobs.csv       # CSV for Excel (also "Export CSV" in Records)
+  python jobs_db.py parts                 # part codes and the G-code names that identify them
+  python jobs_db.py add-part XX "New Part" "New Part Name In GCode"   # a new part
   ```
 
 - **History:** the prints before the database (part numbers 1–36) were imported once from
