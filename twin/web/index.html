@@ -14,18 +14,19 @@
     margin: 0; background: var(--bg); color: var(--text);
     font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
   }
-  header { display: flex; align-items: baseline; gap: 10px; padding: 6px 16px 0; }
-  header h1 { margin: 0; font-size: .95rem; font-weight: 650; }
-  header .sub { color: var(--muted); font-size: .75rem; }
+  header { display: flex; align-items: center; gap: 12px; padding: 6px 16px 0; }
+  header .sub { color: var(--muted); font-size: .75rem; margin-left: 6px; }
+  /* nav: Twin / Data flow / Records; the current page is highlighted (aria-current) */
+  .navbtn { display: inline-flex; align-items: center; gap: 6px; padding: 2px 11px;
+            border: 1.5px solid var(--muted); border-radius: 99px; font-size: .75rem; font-weight: 600;
+            color: var(--text); background: var(--panel); text-decoration: none; transition: box-shadow .2s; }
+  .navbtn:hover { box-shadow: 0 0 12px color-mix(in srgb, var(--text) 25%, transparent); }
+  .navbtn[aria-current="page"] { border-color: var(--ok); color: var(--ok); cursor: default;
+            background: color-mix(in srgb, var(--ok) 16%, var(--panel)); box-shadow: none; }
   /* "Data flow" button: the pulsing dot hints that the page is animated */
-  .flowbtn { align-self: center; margin-left: 18px; display: inline-flex; align-items: center; gap: 6px; padding: 2px 11px;
-             border: 1.5px solid var(--muted); border-radius: 99px; font-size: .75rem; font-weight: 600;
-             color: var(--text); background: var(--panel); text-decoration: none; transition: box-shadow .2s; }
-  .flowbtn:hover { box-shadow: 0 0 12px color-mix(in srgb, var(--text) 25%, transparent); }
-  .flowbtn i { width: 6px; height: 6px; border-radius: 50%; background: #46d9c8; animation: flow-dot 2.6s ease-in-out infinite; }
+  .navbtn i { width: 6px; height: 6px; border-radius: 50%; background: #46d9c8; animation: flow-dot 2.6s ease-in-out infinite; }
   @keyframes flow-dot { 50% { opacity: .25; transform: scale(.6); } }
-  @media (prefers-reduced-motion: reduce) { .flowbtn i { animation: none; } }
-  .flowbtn.recbtn { margin-left: 0; }
+  @media (prefers-reduced-motion: reduce) { .navbtn i { animation: none; } }
   main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr));
          gap: 12px; padding: 6px 12px 12px; }
   /* side by side: the whole page fits the window, the 3D view takes the height left */
@@ -133,10 +134,10 @@
 </head>
 <body>
 <header>
-  <h1>BlackBelt Twin</h1>
+  <a class="navbtn" href="/" aria-current="page">Twin</a>
+  <a class="navbtn" href="flow.html"><i></i>Data flow</a>
+  <a class="navbtn" href="records.html">Records</a>
   <span class="sub" id="updated">connecting…</span>
-  <a class="flowbtn" href="flow.html"><i></i>Data flow</a>
-  <a class="flowbtn recbtn" href="records.html">Records</a>
 </header>
 <main id="printers"></main>
 

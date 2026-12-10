@@ -7,25 +7,31 @@
 <style>
   :root {
     --bg: #0e1013; --panel: #161a1f; --line: #2a3038; --text: #e8ecf0; --muted: #8a94a0;
-    --accent: #ff8a3d; --card: #1b2026; --group: rgba(255,255,255,.025);
+    --accent: #ff8a3d; --ok: #3ccf7a; --card: #1b2026; --group: rgba(255,255,255,.025);
     --c-status: #4ea8f2; --c-gcode: #46d9c8; --c-alert: #ff8a3d; --c-logs: #3ccf7a; --c-weight: #f2c14e;
   }
   @media (prefers-color-scheme: light) {
     :root {
       --bg: #f4f6f8; --panel: #ffffff; --line: #d5dbe1; --text: #1c2228; --muted: #5f6b77;
-      --card: #ffffff; --group: rgba(0,0,0,.03);
+      --card: #ffffff; --group: rgba(0,0,0,.03); --ok: #1c9e52;
       --c-status: #1f7fd1; --c-gcode: #0f9e8f; --c-alert: #e06a1b; --c-logs: #1c9e52; --c-weight: #c08a00;
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: center; gap: 14px; padding: 8px 16px; flex-wrap: wrap; }
-  header h1 { margin: 0; font-size: 1rem; font-weight: 650; }
-  .navbtn { margin-left: 18px; display: inline-flex; align-items: center; padding: 2px 11px;
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 16px; flex-wrap: wrap; }
+  /* nav: Twin / Data flow / Records; the current page is highlighted (aria-current) */
+  .navbtn { display: inline-flex; align-items: center; gap: 6px; padding: 2px 11px;
             border: 1.5px solid var(--muted); border-radius: 99px; font-size: .75rem; font-weight: 600;
             color: var(--text); background: var(--panel); text-decoration: none; transition: box-shadow .2s; }
   .navbtn:hover { box-shadow: 0 0 12px color-mix(in srgb, var(--text) 25%, transparent); }
+  .navbtn[aria-current="page"] { border-color: var(--ok); color: var(--ok); cursor: default;
+            background: color-mix(in srgb, var(--ok) 16%, var(--panel)); box-shadow: none; }
+  /* "Data flow" button: the pulsing dot hints that the page is animated */
+  .navbtn i { width: 6px; height: 6px; border-radius: 50%; background: #46d9c8; animation: flow-dot 2.6s ease-in-out infinite; }
+  @keyframes flow-dot { 50% { opacity: .25; transform: scale(.6); } }
+  @media (prefers-reduced-motion: reduce) { .navbtn i { animation: none; } }
   .ctrl { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: .8rem; color: var(--muted); }
   button { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 7px;
            font: inherit; font-size: .8rem; padding: 4px 10px; cursor: pointer; }
@@ -98,9 +104,9 @@
 </head>
 <body>
 <header>
-  <h1>Data flow</h1>
-  <a class="navbtn" href="/">← Twin</a>
-  <a class="navbtn" href="records.html" style="margin-left: 0">Records</a>
+  <a class="navbtn" href="/">Twin</a>
+  <a class="navbtn" href="flow.html" aria-current="page"><i></i>Data flow</a>
+  <a class="navbtn" href="records.html">Records</a>
   <div class="ctrl">
     <button id="pause">Pause</button>
     <label>Speed <input id="speed" type="range" min="0.25" max="3" step="0.25" value="0.5"></label>

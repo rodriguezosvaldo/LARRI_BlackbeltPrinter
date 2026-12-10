@@ -19,13 +19,19 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: center; gap: 10px; padding: 10px 16px; flex-wrap: wrap; }
-  header h1 { margin: 0; font-size: 1rem; font-weight: 650; }
-  .navbtn { margin-left: 8px; display: inline-flex; align-items: center; padding: 2px 11px;
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; flex-wrap: wrap; }
+  /* nav: Twin / Data flow / Records; the current page is highlighted (aria-current) */
+  .navbtn { display: inline-flex; align-items: center; gap: 6px; padding: 2px 11px;
             border: 1.5px solid var(--muted); border-radius: 99px; font-size: .75rem; font-weight: 600;
             color: var(--text); background: var(--panel); text-decoration: none; transition: box-shadow .2s; }
   .navbtn:hover { box-shadow: 0 0 12px color-mix(in srgb, var(--text) 25%, transparent); }
-  .sub { color: var(--muted); font-size: .75rem; margin-left: auto; }
+  .navbtn[aria-current="page"] { border-color: var(--ok); color: var(--ok); cursor: default;
+            background: color-mix(in srgb, var(--ok) 16%, var(--panel)); box-shadow: none; }
+  /* "Data flow" button: the pulsing dot hints that the page is animated */
+  .navbtn i { width: 6px; height: 6px; border-radius: 50%; background: #46d9c8; animation: flow-dot 2.6s ease-in-out infinite; }
+  @keyframes flow-dot { 50% { opacity: .25; transform: scale(.6); } }
+  @media (prefers-reduced-motion: reduce) { .navbtn i { animation: none; } }
+  .sub { color: var(--muted); font-size: .75rem; margin-left: 6px; }
   main { padding: 0 16px 16px; display: flex; flex-direction: column; gap: 12px; }
   .box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
   .box h3 { margin: 0 0 8px; font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
@@ -67,9 +73,9 @@
 </head>
 <body>
 <header>
-  <h1>Records</h1>
-  <a class="navbtn" href="/">← Twin</a>
-  <a class="navbtn" href="flow.html">Data flow</a>
+  <a class="navbtn" href="/">Twin</a>
+  <a class="navbtn" href="flow.html"><i></i>Data flow</a>
+  <a class="navbtn" href="records.html" aria-current="page">Records</a>
   <span class="sub" id="updated">loading…</span>
 </header>
 <main>

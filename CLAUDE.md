@@ -174,7 +174,7 @@ cancelled (0), review (percent unknown, NULL); `duet_result` keeps the Duet's wo
 `PART_CODES`, longest first (`Roof_Slant_Mirror_Mirror` = old name of RS). CLI: `list`,
 `set-part`, `set-note`, `export`, `import-xlsx` (`logs/Print LOg.xlsx` via zipfile/xml: only
 completed rows (number + listed code + end date, or no dates at all); not cancelled in notes,
-`PRINT ERROR`, started-never-ended, SM/B2/X; a duplicated number keeps the row with an end;
+`PRINT ERROR`, started-never-ended, SM/B2/X (`XLSX_ROW_EDITS`: per-row corrections by the user, e.g. rows 57/58 B2 = BB, rows 5/7/8/9/56 completed without dates); a duplicated number keeps the row with an end;
 matched to `logs/old logs/` by printer + start (else end) within 1 h for pauses, filament, exact
 end; key `xlsx|<printer>|row<n>`, re-runnable).
 

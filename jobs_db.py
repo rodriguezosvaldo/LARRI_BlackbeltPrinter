@@ -337,6 +337,16 @@ XLSX_FIXES = {
     65: {"fields": {"paused_s": 0, "pauses": "[]", "extruded_mm": None, "mid_print": 0},
          "note": "finished without pauses or problems (user); the log's filament (2 m) was partial"},
 }
+# Changes to the raw Excel row before it is checked (user's corrections, 2026-12-10)
+XLSX_ROW_EDITS = {
+    5: {"row": {}, "completed": True, "note": "no start date, completed (user)"},
+    7: {"row": {}, "completed": True, "note": "no start date, completed (user)"},
+    8: {"row": {}, "completed": True, "note": "no start date, completed (user)"},
+    9: {"row": {}, "completed": True, "note": "no start date, completed (user)"},
+    56: {"row": {}, "completed": True, "note": "no dates, completed (user)"},
+    57: {"row": {"part": "BB"}, "note": "part B2 in the Excel = BB (user)"},
+    58: {"row": {"part": "BB"}, "note": "part B2 in the Excel = BB (user)"},
+}
 
 
 def read_xlsx(path: Path) -> list[dict]:
@@ -511,6 +521,7 @@ def import_xlsx(path: Path = XLSX_FILE) -> None:
     for r in rows:
         if not any(k in r for k in ("printer", "number", "part")):
             continue  # empty row
+        r.update(XLSX_ROW_EDITS.get(r["row"], {}).get("row", {}))
         label = f"row {r['row']} ({r.get('printer', '?')}/{r.get('number', '-')}/{r.get('part', '-')})"
         number, part = r.get("number", ""), r.get("part", "")
         start, start_exact = parse_xlsx_time(r.get("start"))
@@ -589,7 +600,11 @@ def import_xlsx(path: Path = XLSX_FILE) -> None:
                 note.append(f"log: {lg['file']}")
             else:
                 unmatched.append(label)
-            if r.get("start") is None:  # no start date: counted as cancelled (user's decision)
+            edit = XLSX_ROW_EDITS.get(r["row"])
+            if edit:
+                note.append(edit["note"])
+            if r.get("start") is None and not (edit and edit.get("completed")):
+                # no start date: counted as cancelled (user's decision)
                 fields["part_number"], fields["result"] = 0, "cancelled"
                 note.append(f"Excel number {number}, no start date: counted as cancelled")
             fix = XLSX_FIXES.get(r["row"])
