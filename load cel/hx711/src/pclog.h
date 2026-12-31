@@ -3,6 +3,7 @@
 // network task; if the PC is down it retries later (oldest CSV rows dropped past PCLOG_MAX_ROWS).
 #pragma once
 #include <Arduino.h>
+#include <ArduinoJson.h>
 
 bool pclogEnabled();
 void pclogBegin();
@@ -12,6 +13,8 @@ void pclogJobLine(const String& key, const String& base, const String& line);
 // One row of logs/print_time_history.csv, sent when a print completes (the PC derives the part)
 void pclogHistory(const String& key, const String& job, uint32_t start, uint32_t end,
                   uint32_t paused);
+// One row of the PC's jobs database (logs/jobs.db): the job log JSON (+ "job"); adds "printer"
+void pclogRecord(JsonDocument& doc);
 void pclogReply(const String& line);
 void pclogCells(uint32_t t, long c1, long c2);
 

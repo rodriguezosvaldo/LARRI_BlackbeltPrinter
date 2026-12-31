@@ -43,6 +43,7 @@ REQUEST_STATE_S = 10
 PAUSE_REPLY_WINDOW_S = REQUEST_STATE_S + 5
 PRINTER_FRONT_MM = 800
 PART_EDGE_WARN_MM = 10
+FILE_END_MARGIN = 65536  # finished = G-code read to within this of its end (printer.cpp jobResult)
 DUET_DOWN_S = 60    # "Duet Unreachable": failed polls in a row for this long (DUET_DOWN_MS)...
 DUET_DOWN_POLLS = 3  # ...and at least this many
 TIMEOUT = 10
@@ -285,12 +286,18 @@ class Monitor:
         log = self.job
         if log is None:
             # A job already running when the backup starts isn't announced (like the ESP32 at boot)
-            log = self.job = {"file": file_name, "start": now - (job.get("duration") or 0),
+            # job.duration leaves the pauses out: + job.pauseDuration = the real start
+            log = self.job = {"file": file_name,
+                              "start": now - (job.get("duration") or 0) - (job.get("pauseDuration") or 0),
                               "pause_start": None, "paused_total": 0.0, "edge_warned": False,
-                              "edge_checked": False, "mid_print": first_poll}
+                              "edge_checked": False, "mid_print": first_poll,
+                              "file_pos": None, "size": 0}
             if not first_poll:
                 self.notify("Print Started", f"{self.short}\nJob: {job_name(file_name)}",
                             tags="printer")
+        if job.get("filePosition") is not None:
+            log["file_pos"] = job["filePosition"]
+        log["size"] = (job.get("file") or {}).get("size") or log["size"]
         if status in PAUSED and log["pause_start"] is None:
             log["pause_start"] = now
         elif status not in PAUSED and log["pause_start"] is not None:
@@ -301,12 +308,11 @@ class Monitor:
         log, self.job = self.job, None
         if log["pause_start"] is not None:
             log["paused_total"] += now - log["pause_start"]
-        if job.get("lastFileCancelled"):
-            title, prio, tags = "Print Cancelled", "high", "octagonal_sign"
-        elif job.get("lastFileAborted"):
-            title, prio, tags = "Print Aborted", "high", "octagonal_sign"
-        else:
+        # RRF 3.5 has no job.lastFileCancelled: finished = G-code read to its end at the last poll
+        if log["file_pos"] is None or not log["size"] or log["size"] - log["file_pos"] <= FILE_END_MARGIN:
             title, prio, tags = "Print Finished", "default", "white_check_mark"
+        else:
+            title, prio, tags = "Print Cancelled", "high", "octagonal_sign"
         total = job.get("lastDuration") or now - log["start"]
         self.notify(title, f"{self.short}\nJob: {job_name(log['file'])}\n"
                     f"Total {fmt_duration(total)} | paused {fmt_duration(log['paused_total'])}",

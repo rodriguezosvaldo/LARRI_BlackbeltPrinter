@@ -123,3 +123,8 @@ const int DUET_DOWN_POLLS = 3;
 // only checked from job.layer ≥ 1 (before that Z is still the previous print's).
 const double PRINTER_FRONT_MM = 800;      // nozzle line -> front edge of the belt
 const double PART_EDGE_WARN_MM = 10;      // warn this much before the part reaches the edge
+// Job result: RRF 3.5 has no job.lastFileCancelled / lastFileAborted, so a job counts as
+// finished when the last poll before its end had read the G-code to within this many bytes of
+// its end (job.filePosition vs job.file.size; ~10 min of printing on a 28 MB, 70 h file),
+// cancelled otherwise (aborted = cancelled). Same in backup_monitor.FILE_END_MARGIN.
+const long FILE_END_MARGIN = 65536;

@@ -1,6 +1,7 @@
 #include "printer.h"
 
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <math.h>
 #include <vector>
@@ -172,7 +173,7 @@ void checkReply() {
     String reply;
     // Replies are only logged on the PC, never sent to ntfy: the events they report (pause,
     // resume...) are already notified by checkStateStatus, and print start/end by checkJobLog
-    // ("Print Started", "Print Finished/Cancelled/Aborted"), so a reply would be a duplicate.
+    // ("Print Started", "Print Finished/Cancelled"), so a reply would be a duplicate.
     if (httpGet("/rr_reply", reply, false)) {
       reply.trim();
       if (reply.length()) saveLastReply(reply);
@@ -200,8 +201,7 @@ bool readJob(JsonDocument& doc) {
   f["timesLeft"]["filament"] = true;
   f["build"]["objects"][0]["name"] = true;
   f["lastDuration"] = true;
-  f["lastFileCancelled"] = true;
-  f["lastFileAborted"] = true;
+  f["pauseDuration"] = true;
   if (!duetModel("job", "d99vno", doc, true, &filter) || !doc["result"].is<JsonObject>()) {
     prevHasLayer = false;  // same as the old separate job.layer request failing
     prevLayer = 0;
@@ -309,7 +309,8 @@ struct JobLog {
   String lastModified;
   time_t start = 0;
   time_t end = 0;      // 0 = running
-  String result;       // finished / cancelled / aborted once ended
+  String result;       // finished / cancelled once ended (jobResult)
+  long filePos = -1;   // job.filePosition at the last poll while running, -1 = unknown
   bool hasZ = false;   // last belt Z of the job (from layer 1)
   double lastZ = 0;
   std::vector<Pause> pauses;
@@ -322,6 +323,7 @@ struct JobLog {
   bool startedMidPrint = false;  // job already running at boot (first job read)
   bool edgeChecked = false;  // belt Z read at least once for this job
   bool edgeWarned = false;   // "part reaching the edge" handled for this job
+  bool recordSent = false;   // "running" row sent to the PC's jobs database
 } jobLog;
 
 // Share of the G-code's filament the Duet extruded (job.rawExtrusion counts from the job start,
@@ -331,6 +333,46 @@ const double COMPLETE_MIN_FRACTION = 0.95;
 void jobWrite(const String& line) {
   Serial.printf("[job] %s\n", line.c_str());
   pclogJobLine(jobLog.key, jobLog.base, line);
+}
+
+// Job log as JSON: /api/spools printer.job_log (the twin) and the PC's jobs database (/record)
+void jobLogJson(const JobLog& j, JsonObject o) {
+  o["file"] = j.file;
+  o["size"] = j.size;
+  if (j.lastModified.length()) o["last_modified"] = j.lastModified;
+  else o["last_modified"] = nullptr;
+  o["key"] = j.key;
+  o["base"] = j.base;
+  o["start"] = (long)j.start;
+  o["mid_print"] = j.startedMidPrint;  // log started mid-print: earlier pauses unknown
+  if (j.end) o["end"] = (long)j.end; else o["end"] = nullptr;
+  if (j.result.length()) o["result"] = j.result; else o["result"] = nullptr;
+  if (j.hasSample) o["extruded_mm"] = j.extruded; else o["extruded_mm"] = nullptr;
+  if (j.needed > 0) o["filament_mm"] = j.needed; else o["filament_mm"] = nullptr;
+  if (j.hasSample && j.needed > 0) o["percent"] = min(j.lastRaw / j.needed * 100, 100.0);
+  else o["percent"] = nullptr;
+  double paused = j.pausedTotal;
+  if (j.pauseStart && !j.end && timeValid()) paused += difftime(time(nullptr), j.pauseStart);
+  o["paused_s"] = lround(paused);
+  if (j.hasZ) o["z"] = j.lastZ; else o["z"] = nullptr;
+  JsonArray ps = o["pauses"].to<JsonArray>();
+  for (const Pause& pz : j.pauses) {
+    JsonObject x = ps.add<JsonObject>();
+    x["t"] = (long)pz.t;
+    if (pz.hasZ) x["z"] = pz.z; else x["z"] = nullptr;
+    if (pz.hasPct) x["pct"] = pz.pct; else x["pct"] = nullptr;
+    if (pz.secs >= 0) x["secs"] = lround(pz.secs); else x["secs"] = nullptr;
+    x["reason"] = pz.reason;
+  }
+}
+
+// Jobs database row on the PC: when the job starts and at each pause / resume (end null =
+// running), and when it ends
+void jobRecord() {
+  JsonDocument doc;
+  jobLogJson(jobLog, doc.to<JsonObject>());
+  doc["job"] = jobLog.file;
+  pclogRecord(doc);
 }
 
 // "0:/gcodes/My part.gcode" -> "My part.gcode"
@@ -361,6 +403,7 @@ String jobStem(String fileName) {
   return out;
 }
 
+// duration = job.duration + job.pauseDuration: the time since the job really started
 void jobLogStart(const String& fileName, double duration, time_t now) {
   // p1_243_2026-10-11_<job>.log (the PC adds _2, _3... if the same job prints again that day)
   jobLog = JobLog();
@@ -414,18 +457,31 @@ void jobLogConsumption() {
   jobWrite(buf);
 }
 
+void jobLogSave();
+void jobLogClearSaved();
+
+// finished = the G-code was read to its end (FILE_END_MARGIN) at the last poll before the end.
+// Position unknown: the filament share decides (as the print time history does).
+const char* jobResult() {
+  if (jobLog.filePos >= 0 && jobLog.size > 0)
+    return jobLog.size - jobLog.filePos <= FILE_END_MARGIN ? "finished" : "cancelled";
+  bool complete = !jobLog.needed || !jobLog.hasSample ||
+                  jobLog.lastRaw >= COMPLETE_MIN_FRACTION * jobLog.needed;
+  return complete ? "finished" : "cancelled";
+}
+
 void jobLogEnd(JsonVariantConst job, time_t now) {
   if (jobLog.pauseStart) jobLogResume(now);
   jobLogConsumption();
-  const char* result = job["lastFileCancelled"].as<bool>() ? "cancelled"
-                       : job["lastFileAborted"].as<bool>() ? "aborted"
-                                                           : "finished";
+  const char* result = jobResult();
   double total = job["lastDuration"].as<double>();
   if (!total) total = difftime(now, jobLog.start);
   jobWrite("END     " + fmtDt(now) + "  " + result + " | total " + fmtDuration(total) +
            " | paused " + fmtDuration(jobLog.pausedTotal));
   jobLog.end = now;
   jobLog.result = result;
+  jobRecord();
+  jobLogClearSaved();
   bool finished = !strcmp(result, "finished");
   // Print time history (PC): only prints run from start to end
   bool complete = !jobLog.needed || !jobLog.hasSample ||
@@ -439,14 +495,134 @@ void jobLogEnd(JsonVariantConst job, time_t now) {
     Serial.printf("[job] not in history: extruded %.0f of %.0f mm (resumed mid-file?)\n",
                   jobLog.lastRaw, jobLog.needed);
   }
-  const char* title = finished ? "Print Finished"
-                      : result[0] == 'c' ? "Print Cancelled"
-                                         : "Print Aborted";
+  const char* title = finished ? "Print Finished" : "Print Cancelled";
   notify(title,
          String(PRINTER_SHORT) + "\nJob: " + jobFileName(jobLog.file) +
              "\nTotal " + fmtDuration(total) + " | paused " + fmtDuration(jobLog.pausedTotal),
          finished ? "default" : "high", finished ? "white_check_mark" : "octagonal_sign");
   jobLog.active = false;
+}
+
+// ---------- Job log in NVS: survives a reboot, an OTA update or a USB flash ----------
+// Saved when the job starts, its first record is sent, at each pause / resume and at the edge
+// alert (a few writes per job); erased when it ends. At boot, a job still running on the Duet
+// with the same file continues from it: same key and start, its pauses, filament (the next
+// rawExtrusion delta covers the time the ESP32 was off), edge alert state.
+const char* JOB_NVS = "joblog";
+double jobDuetDuration = 0;  // job.duration at the last poll (printing time, pauses left out)
+
+void jobLogSave() {
+  JsonDocument d;
+  d["f"] = jobLog.file;
+  d["b"] = jobLog.base;
+  d["k"] = jobLog.key;
+  d["sz"] = jobLog.size;
+  d["lm"] = jobLog.lastModified;
+  d["s"] = (long)jobLog.start;
+  if (jobLog.hasZ) d["z"] = jobLog.lastZ;
+  d["pt"] = jobLog.pausedTotal;
+  d["ps"] = (long)jobLog.pauseStart;
+  if (jobLog.hasSample) {
+    d["fs"] = jobLog.firstSample;
+    d["lr"] = jobLog.lastRaw;
+    d["lt"] = jobLog.lastTime;
+  }
+  d["ex"] = jobLog.extruded;
+  d["nd"] = jobLog.needed;
+  d["mp"] = jobLog.startedMidPrint;
+  d["ew"] = jobLog.edgeWarned;
+  d["fp"] = jobLog.filePos;
+  d["du"] = jobDuetDuration;
+  JsonArray ps = d["p"].to<JsonArray>();
+  for (const Pause& pz : jobLog.pauses) {
+    JsonObject x = ps.add<JsonObject>();
+    x["t"] = (long)pz.t;
+    if (pz.hasZ) x["z"] = pz.z;
+    if (pz.hasPct) x["c"] = pz.pct;
+    x["d"] = pz.secs;
+    x["r"] = pz.reason;
+  }
+  String buf;
+  serializeJson(d, buf);
+  Preferences prefs;
+  if (!prefs.begin(JOB_NVS, false)) return;
+  size_t n = prefs.putBytes("log", buf.c_str(), buf.length());
+  prefs.end();
+  if (n != buf.length()) Serial.printf("[job] NVS save failed (%u bytes)\n", (unsigned)buf.length());
+}
+
+void jobLogClearSaved() {
+  Preferences prefs;
+  if (!prefs.begin(JOB_NVS, false)) return;
+  if (prefs.isKey("log")) prefs.remove("log");
+  prefs.end();
+}
+
+// The job log saved before this boot, if it is this Duet job (same file and it kept running:
+// printing time not lower than when saved, start within 30 min of now - duration - pauses).
+bool jobLogRestore(const String& fileName, JsonVariantConst job, time_t now) {
+  Preferences prefs;
+  if (!prefs.begin(JOB_NVS, true)) return false;
+  size_t len = prefs.isKey("log") ? prefs.getBytesLength("log") : 0;
+  String buf;
+  if (len) {
+    std::vector<char> raw(len);
+    prefs.getBytes("log", raw.data(), len);
+    buf = String(raw.data(), len);
+  }
+  prefs.end();
+  JsonDocument d;
+  if (!len || deserializeJson(d, buf)) return false;
+  const char* lm = job["file"]["lastModified"];
+  double dur = job["duration"] | 0.0;
+  bool same = fileName == (d["f"] | "") && (long)(job["file"]["size"] | 0L) == (d["sz"] | 0L) &&
+              String(lm ? lm : "") == (d["lm"] | "") && dur + 60 >= (d["du"] | 0.0);
+  if (same && !job["pauseDuration"].isNull()) {
+    double est = now - dur - job["pauseDuration"].as<double>();
+    same = fabs(est - (d["s"] | 0L)) <= 1800;
+  }
+  if (!same) {
+    Serial.printf("[job] saved job log is another job (%s), not restored\n", d["f"] | "");
+    jobLogClearSaved();
+    return false;
+  }
+  jobLog = JobLog();
+  jobLog.active = true;
+  jobLog.file = fileName;
+  jobLog.base = d["b"] | "";
+  jobLog.key = d["k"] | "";
+  jobLog.size = d["sz"] | 0L;
+  jobLog.lastModified = d["lm"] | "";
+  jobLog.start = d["s"] | 0L;
+  jobLog.hasZ = !d["z"].isNull();
+  jobLog.lastZ = d["z"] | 0.0;
+  jobLog.pausedTotal = d["pt"] | 0.0;
+  jobLog.pauseStart = d["ps"] | 0L;
+  jobLog.hasSample = !d["lr"].isNull();
+  jobLog.firstSample = d["fs"] | 0.0;
+  jobLog.lastRaw = d["lr"] | 0.0;
+  jobLog.lastTime = d["lt"] | 0.0;
+  jobLog.extruded = d["ex"] | 0.0;
+  jobLog.needed = d["nd"] | 0.0;
+  jobLog.startedMidPrint = d["mp"] | false;
+  jobLog.edgeWarned = d["ew"] | false;
+  jobLog.edgeChecked = true;
+  jobLog.filePos = d["fp"] | -1L;
+  jobLog.recordSent = true;  // the running record was sent before the reboot
+  for (JsonObjectConst x : d["p"].as<JsonArrayConst>()) {
+    Pause pz;
+    pz.t = x["t"] | 0L;
+    pz.hasZ = !x["z"].isNull();
+    pz.z = x["z"] | 0.0;
+    pz.hasPct = !x["c"].isNull();
+    pz.pct = x["c"] | 0.0;
+    pz.secs = x["d"] | -1.0;
+    pz.reason = x["r"] | "";
+    jobLog.pauses.push_back(pz);
+  }
+  jobWrite("RESTART " + fmtDt(now) + "  (ESP32 restarted, job log restored: " +
+           String((unsigned)jobLog.pauses.size()) + " pauses)");
+  return true;
 }
 
 // One log per print: START, every PAUSE/RESUME, END. A job = job.file.fileName not null.
@@ -461,10 +637,16 @@ void checkJobLog(const String& status, JsonVariantConst job) {
 
   bool firstPoll = !jobPolled;
   jobPolled = true;
-  if (!fn) return;
-  if (!jobLog.active) {
-    jobLogStart(fileName, job["duration"].as<double>(), now);
+  if (!fn) {
+    if (firstPoll) jobLogClearSaved();  // the saved job ended while the ESP32 was off
+    return;
+  }
+  jobDuetDuration = job["duration"] | 0.0;
+  bool changed = false;  // pause / resume this poll: save + record
+  if (!jobLog.active && !(firstPoll && jobLogRestore(fileName, job, now))) {
+    jobLogStart(fileName, jobDuetDuration + (job["pauseDuration"] | 0.0), now);
     jobLog.startedMidPrint = firstPoll;
+    changed = true;
     if (!firstPoll)
       notify("Print Started",
              String(PRINTER_SHORT) + "\nJob: " + jobFileName(fileName),
@@ -501,10 +683,20 @@ void checkJobLog(const String& status, JsonVariantConst job) {
       snprintf(where + strlen(where), sizeof(where) - strlen(where), "  %.1f%%", pz.pct);
     jobWrite("PAUSE   " + fmtDt(now) + where + (reason.length() ? "  (" + reason + ")" : ""));
     pauseReason = "";
+    changed = true;
   } else if (!isPaused(status) && jobLog.pauseStart) {
     jobLogResume(now);
+    changed = true;
   }
   if (!job["rawExtrusion"].isNull()) jobLogSample(job["rawExtrusion"].as<double>(), now);
+  if (!job["filePosition"].isNull()) jobLog.filePos = job["filePosition"].as<long>();
+  // Jobs database (PC): after the first read (G-code filament total and mid_print known) and at
+  // each pause / resume, so the pauses are there even if this job log is lost
+  if (!jobLog.recordSent || changed) {
+    jobLog.recordSent = true;
+    jobRecord();
+  }
+  if (changed) jobLogSave();
 }
 
 // Copy of the job log for /api/spools (the web server runs on the other core). Kept after the
@@ -528,6 +720,7 @@ void checkPartEdge(const String& status) {
   jobLog.edgeChecked = true;
   if (z < PRINTER_FRONT_MM - PART_EDGE_WARN_MM) return;
   jobLog.edgeWarned = true;
+  jobLogSave();
   // Already past the edge on the first read of a job running at boot: don't announce it again
   if (firstRead && jobLog.startedMidPrint) return;
   char pos[48];
@@ -658,34 +851,7 @@ void printerStatusJson(JsonObject out) {
   if (!j.start) {
     out["job_log"] = nullptr;
   } else {
-    JsonObject o = out["job_log"].to<JsonObject>();
-    o["file"] = j.file;
-    o["size"] = j.size;
-    if (j.lastModified.length()) o["last_modified"] = j.lastModified;
-    else o["last_modified"] = nullptr;
-    o["key"] = j.key;
-    o["base"] = j.base;
-    o["start"] = (long)j.start;
-    o["mid_print"] = j.startedMidPrint;  // log started mid-print: earlier pauses unknown
-    if (j.end) o["end"] = (long)j.end; else o["end"] = nullptr;
-    if (j.result.length()) o["result"] = j.result; else o["result"] = nullptr;
-    if (j.hasSample) o["extruded_mm"] = j.extruded; else o["extruded_mm"] = nullptr;
-    if (j.needed > 0) o["filament_mm"] = j.needed; else o["filament_mm"] = nullptr;
-    if (j.hasSample && j.needed > 0) o["percent"] = min(j.lastRaw / j.needed * 100, 100.0);
-    else o["percent"] = nullptr;
-    double paused = j.pausedTotal;
-    if (j.pauseStart && !j.end && timeValid()) paused += difftime(time(nullptr), j.pauseStart);
-    o["paused_s"] = lround(paused);
-    if (j.hasZ) o["z"] = j.lastZ; else o["z"] = nullptr;
-    JsonArray ps = o["pauses"].to<JsonArray>();
-    for (const Pause& pz : j.pauses) {
-      JsonObject x = ps.add<JsonObject>();
-      x["t"] = (long)pz.t;
-      if (pz.hasZ) x["z"] = pz.z; else x["z"] = nullptr;
-      if (pz.hasPct) x["pct"] = pz.pct; else x["pct"] = nullptr;
-      if (pz.secs >= 0) x["secs"] = lround(pz.secs); else x["secs"] = nullptr;
-      x["reason"] = pz.reason;
-    }
+    jobLogJson(j, out["job_log"].to<JsonObject>());
   }
   xSemaphoreGive(stateLock);
 }
