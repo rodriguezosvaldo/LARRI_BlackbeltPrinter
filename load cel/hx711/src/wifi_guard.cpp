@@ -415,13 +415,21 @@ void step() {
       fails++;
       xSemaphoreTake(lock, portMAX_DELAY);
       if (!failed && ev.associated) cur.flags |= FLAG_NO_IP;  // associated, DHCP never answered
-      if (!outageRecorded) outageOpen();  // a boot without WiFi: stored from its first failure
+      outageSync();
       statusName = "no_wifi";
       xSemaphoreGive(lock);
       Serial.printf("[wifi] attempt failed: %s\n",
                     failed ? reasonName(ev.reason)
                            : (ev.associated ? "associated but no IP (DHCP)" : "timeout"));
     }
+  }
+
+  // A boot without network is stored once it lasts WIFI_RETRY_MS (the core's own retry of the
+  // first connection fails the first attempt at almost every boot, then connects at once)
+  if (inOutage && !outageRecorded && now - outageStartMs >= WIFI_RETRY_MS) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    outageOpen();
+    xSemaphoreGive(lock);
   }
 
   if (link && !linkPrev) {

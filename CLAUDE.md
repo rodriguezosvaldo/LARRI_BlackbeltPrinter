@@ -164,7 +164,7 @@ slow/offline PC or ntfy never delays polling or the web page.
   `portMUX`; the rest is under `lock`. Diagnostics: ring of `WIFI_DIAG_MAX` `Outage` structs as
   one blob in NVS namespace `wifidiag` (bump `DIAG_VERSION` if the struct changes), written at
   an outage's start, end and before a restart, never per attempt; an outage still open at boot
-  becomes `reset`. A boot that connects within its first attempt isn't stored. `GET /api/wifi`
+  becomes `reset`. A boot outage is stored only once it lasts `WIFI_RETRY_MS` (the core's own first-connect retry fails the first attempt at almost every boot). `GET /api/wifi`
   = `wifiGuardJson()`. While the WiFi is down the other tasks skip their work
   (`WiFi.isConnected()`).
 - **`web.cpp` + `pages.h`**: `/` dashboard (fetches its own `/api/spools` and the peer's, CORS
