@@ -10,5 +10,6 @@ uint32_t cellsLastSeenUnix();  // unix time of the last good reading (0 = none)
 
 String cellsDataJson();  // GET /data: {"seq","ok","cell1","cell2"}
 String calibJson();      // GET /calibration
+bool calibRunning();     // a calibration is collecting readings (the WiFi guard won't restart)
 void calibStart();
 void calibCancel();

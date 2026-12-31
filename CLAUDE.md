@@ -66,7 +66,8 @@ constants ported from the Python (`RATE_WINDOW`, `JUMP_THRESHOLD`, `TENSION_OFFS
 `FILAMENT_LOW_HOURS`, ...). Keep both printers' blocks in sync when adding a setting.
 
 Tasks: `loop()` (core 1) runs the web server and HX711 reads; on core 0, `reply`
-(every `REQUEST_REPLY_MS` = 0.5 s), `state` (every 10 s) and `net` (sends ntfy + PC logs) tasks.
+(every `REQUEST_REPLY_MS` = 0.5 s), `state` (every 10 s), `net` (sends ntfy + PC logs) and
+`wifi` (`wifi_guard.cpp`) tasks.
 HTTP calls that may be slow (ntfy over TLS, the PC) only happen in `net`, through queues, so a
 slow/offline PC or ntfy never delays polling or the web page.
 
@@ -145,12 +146,33 @@ slow/offline PC or ntfy never delays polling or the web page.
   over HTTPS (`setInsecure()`); failures are logged, never retried or raised.
 - **`pclog.cpp`**: queues for the PC (`/job`, `/reply` events in order; `/cells` rows once a
   minute, max `PCLOG_MAX_ROWS` kept while the PC is down). `pclogLoadHistory()` at boot streams
-  `GET /cells/recent` into the spool history.
+  `GET /cells/recent` into the spool history. `pclogSavePending()` (called by the WiFi guard
+  before its restart) writes the pending `/job`, `/history` and the last `/record` per key to NVS
+  (namespace `pclog`, ≤ `PCLOG_NVS_MAX` bytes, oldest dropped); `pclogBegin()` queues them again.
+  `/reply` events and `/cells` rows are not kept.
+- **`wifi_guard.cpp`**: the only code that connects the WiFi (`setAutoReconnect(false)`,
+  `persistent(false)`, `setSleep(false)`; the core still retries once by itself on the first
+  disconnect after boot). Constants `WIFI_*` in `config.h`. Own task: attempt now, then every
+  `WIFI_RETRY_MS` (never over one in progress, done = IP, a disconnect event or
+  `WIFI_CONNECT_TIMEOUT_MS`); radio off/on after `WIFI_RADIO_CYCLE_FAILS`. "Connected without a
+  network" = no TCP connect (refused counts as reachable, lwIP sockets) to the gateway:80 or the
+  printer for `WIFI_NO_NET_MS` → disconnect + reconnect. An outage ends only when that probe
+  works. `ESP.restart()` after `WIFI_RESTART_MS` (`WIFI_RESTART_BACKOFF_MS` while `restarts` in
+  NVS > 0, reset after `WIFI_STABLE_MS` up), held while `calibRunning()` / `otaBusy()`. After a
+  reconnection: `MDNS.end/begin`, HTTP self-check `GET /data`, `webRestart()` from `loop()`
+  (`wifiGuardTakeWebRestart`) if it fails. `onEvent` callback only updates counters under a
+  `portMUX`; the rest is under `lock`. Diagnostics: ring of `WIFI_DIAG_MAX` `Outage` structs as
+  one blob in NVS namespace `wifidiag` (bump `DIAG_VERSION` if the struct changes), written at
+  an outage's start, end and before a restart, never per attempt; an outage still open at boot
+  becomes `reset`. A boot that connects within its first attempt isn't stored. `GET /api/wifi`
+  = `wifiGuardJson()`. While the WiFi is down the other tasks skip their work
+  (`WiFi.isConnected()`).
 - **`web.cpp` + `pages.h`**: `/` dashboard (fetches its own `/api/spools` and the peer's, CORS
   open), `/config`, `/calib`, `/api/spools` (same shape as the old `spool_monitor.py` API with
   only this printer, plus `printer`, `self`, `peer`), `/api/config` GET/POST, `/data`,
   `/calibration`, `/calibration/start|cancel`, `/update` (page + POST firmware, `Update` lib,
-  restart 1.5 s after success). `/api/spools` also has `fw` (= build date/time `FW_BUILD`).
+  restart 1.5 s after success), `/api/wifi` (WiFi guard). `/api/spools` also has `fw` (= build
+  date/time `FW_BUILD`).
 
 Pins (both S3): cell 1 DOUT 17 / SCK 18, cell 2 DOUT 15 / SCK 16 — avoid GPIO 19/20
 (native USB). The ESP32s get their IP by DHCP; `PEER_URL` (or

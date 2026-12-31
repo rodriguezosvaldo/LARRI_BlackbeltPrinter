@@ -33,7 +33,7 @@ struct CalibStats {
 };
 
 enum CalibState { CALIB_IDLE, CALIB_RUNNING, CALIB_DONE, CALIB_CANCELLED };
-CalibState calibState = CALIB_IDLE;
+volatile CalibState calibState = CALIB_IDLE;  // also read by the WiFi guard task (calibRunning)
 CalibStats calib1, calib2;
 CalibUpdate calibUpd[NUM_CELLS];  // what each cell's result did to empty/full
 unsigned long calibStartMs = 0;
@@ -140,6 +140,7 @@ void cellsLoop() {
 }
 
 bool cellsOk() { return sensorOk; }
+bool calibRunning() { return calibState == CALIB_RUNNING; }
 uint32_t cellsLastSeenUnix() { return lastSeenUnix; }
 
 String cellsDataJson() {

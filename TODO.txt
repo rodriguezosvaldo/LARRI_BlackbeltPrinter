@@ -1,0 +1,3 @@
+- Flash both ESP32s (P1 and P2) to apply the WiFi guard (wifi_guard.cpp: forced reconnection,
+  restart without network, /api/wifi diagnostics, pending PC logs saved before that restart).
+  Not flashed yet: the printers were printing. Then run the hotspot test plan.

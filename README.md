@@ -144,6 +144,38 @@ The serial monitor (115200 baud) prints the IP, every 10 s the printer state, th
 and the job-log lines. The clock comes from NTP (US Eastern time), so the network needs
 internet access (also needed for ntfy).
 
+### WiFi reconnection and diagnostics (`wifi_guard.cpp`)
+
+The ESP32 reconnects on its own (the WiFi library's auto-reconnect is off and WiFi power saving
+is disabled):
+
+- **Lost WiFi:** a new attempt right away, then one every 20 s. After 3 failures in a row the
+  radio is switched off and on.
+- **Connected but no network:** no IP, or for 60 s no TCP connection could be opened to the
+  router (port 80) or to the printer. This counts as an outage too: it disconnects and
+  reconnects. The PC, ntfy or internet being down does not count.
+- **Restart:** after 5 min without the network, the ESP32 restarts. If the network is still not
+  back after that restart, it waits 30 min before each further restart (so a router switched off
+  doesn't cause a reboot loop). It goes back to 5 min once the network has worked for 10 min.
+  Never during a calibration or a firmware update: the restart waits for them. Before the
+  restart, the pending job-log lines and jobs-database records are saved in flash and sent to
+  the PC after the reboot. Load-cell rows and printer replies not yet sent are lost.
+- **After a reconnection:** mDNS (`bb-p1.local` / `bb-p2.local`) is restarted, and the ESP32
+  checks that its web server answers (restarting it if not).
+
+`http://<esp32-ip>/api/wifi` shows the current state and the last 20 outages, kept in flash
+across restarts:
+
+- the current state: status, IP, RSSI / channel / BSSID, memory, last reset reason, uptime,
+  restarts in a row and time until the next restart;
+- per outage: start and duration, disconnect reason (code + name), kind (`no_wifi` /
+  `connected_no_network`), last RSSI / channel / BSSID, attempts and radio cycles, recovery
+  (`self`, `restart`, or `reset` if the board was reset for another reason during it) and free
+  memory at the start.
+
+While the WiFi is down the ESP32 can't reach the Duet either, so a pause that starts and ends
+during an outage is not seen.
+
 ### Web pages (port 80 of either ESP32)
 
 | URL | What |
@@ -152,6 +184,7 @@ internet access (also needed for ntfy).
 | `/config` | Per-cell `full` / `empty` / `ref_rate` / note (what `spools.json` used to hold) and the other ESP32's URL. Saved in the ESP32's flash. |
 | `/calib` | Calibration: 100 readings per cell -> mean / std dev. A mean within 100k counts of the saved empty reel / full spool replaces it (saved to flash). |
 | `/api/spools`, `/api/config`, `/data`, `/calibration` | JSON APIs |
+| `/api/wifi` | WiFi state and the last 20 outages (see above) |
 
 **Time left** = `(reading − empty) / rate`. The live rate is the least-squares slope of the last
 2 h of readings (shown after 10 min of data); while consuming, 15,000 counts are added to the

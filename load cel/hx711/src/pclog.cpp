@@ -2,8 +2,10 @@
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <deque>
+#include <vector>
 
 #include "config.h"
 #include "spool.h"
@@ -20,6 +22,9 @@ const size_t MAX_EVENTS = 300;           // pending job-log / reply lines
 const size_t ROWS_PER_POST = 300;
 const unsigned long CELLS_SEND_MS = 60000;   // send readings once a minute
 const unsigned long RETRY_MS = 30000;        // after a failed request
+// Pending events saved before a WiFi-guard restart (NVS partition is 20 KB, shared)
+const char* PCLOG_NVS = "pclog";
+const size_t PCLOG_NVS_MAX = 4096;           // bytes
 
 struct Event {
   const char* path;  // "/job", "/history", "/record" or "/reply"
@@ -75,7 +80,100 @@ bool post(const char* path, const String& body) {
 
 bool pclogEnabled() { return strlen(LOG_SERVER_URL) > 0; }
 
-void pclogBegin() { lock = xSemaphoreCreateMutex(); }
+namespace {
+
+// Saved as "path\tbody\n" lines (serializeJson escapes tabs and newlines inside the body)
+const char* const EVENT_PATHS[] = {"/job", "/history", "/record", "/reply"};
+
+void restorePending() {
+  Preferences p;
+  if (!p.begin(PCLOG_NVS, false)) return;
+  size_t len = p.isKey("events") ? p.getBytesLength("events") : 0;
+  String buf;
+  if (len) {
+    std::vector<char> raw(len);
+    p.getBytes("events", raw.data(), len);
+    buf = String(raw.data(), len);
+    p.remove("events");
+  }
+  p.end();
+  if (!len) return;
+  int n = 0;
+  int pos = 0;
+  while (pos < (int)buf.length()) {
+    int nl = buf.indexOf('\n', pos);
+    if (nl < 0) nl = buf.length();
+    int tab = buf.indexOf('\t', pos);
+    if (tab > pos && tab < nl) {
+      String path = buf.substring(pos, tab);
+      for (const char* known : EVENT_PATHS) {
+        if (path == known) {
+          events.push_back({known, buf.substring(tab + 1, nl)});
+          n++;
+          break;
+        }
+      }
+    }
+    pos = nl + 1;
+  }
+  Serial.printf("[pclog] %d pending logs from before the restart queued again\n", n);
+}
+
+}  // namespace
+
+void pclogBegin() {
+  lock = xSemaphoreCreateMutex();
+  if (pclogEnabled()) restorePending();
+}
+
+int pclogSavePending() {
+  if (!pclogEnabled()) return 0;
+  std::vector<Event> keep;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (const Event& e : events)
+    if (strcmp(e.path, "/reply")) keep.push_back(e);
+  xSemaphoreGive(lock);
+  // Records: only the last of each job (the PC upserts by key, the last one has everything)
+  std::vector<String> seen;
+  for (int i = (int)keep.size() - 1; i >= 0; i--) {
+    if (strcmp(keep[i].path, "/record")) continue;
+    JsonDocument filter, d;
+    filter["key"] = true;
+    deserializeJson(d, keep[i].body, DeserializationOption::Filter(filter));
+    String key = d["key"] | "";
+    bool dup = false;
+    for (const String& k : seen) dup = dup || k == key;
+    if (dup) keep.erase(keep.begin() + i);
+    else seen.push_back(key);
+  }
+  // Newest first until the budget is used: the oldest are dropped
+  size_t total = 0, first = keep.size();
+  while (first > 0) {
+    size_t sz = strlen(keep[first - 1].path) + keep[first - 1].body.length() + 2;
+    if (total + sz > PCLOG_NVS_MAX) break;
+    total += sz;
+    first--;
+  }
+  if (first) Serial.printf("[pclog] %u oldest pending logs don't fit in NVS, dropped\n", (unsigned)first);
+  String buf;
+  buf.reserve(total);
+  for (size_t i = first; i < keep.size(); i++) {
+    buf += keep[i].path;
+    buf += '\t';
+    buf += keep[i].body;
+    buf += '\n';
+  }
+  Preferences p;
+  if (!p.begin(PCLOG_NVS, false)) return 0;
+  size_t written = buf.length() ? p.putBytes("events", buf.c_str(), buf.length()) : 0;
+  if (!buf.length() && p.isKey("events")) p.remove("events");
+  p.end();
+  if (buf.length() && written != buf.length()) {
+    Serial.println("[pclog] NVS write failed, pending logs not saved");
+    return 0;
+  }
+  return keep.size() - first;
+}
 
 void pclogJobLine(const String& key, const String& base, const String& line) {
   JsonDocument doc;

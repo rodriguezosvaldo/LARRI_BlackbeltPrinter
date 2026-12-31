@@ -4,11 +4,12 @@
 //   - printer monitor: Duet polling, ntfy alerts, job logs           printer.cpp, ntfy.cpp
 //   - dashboard and JSON API on port 80                              web.cpp, pages.h
 //   - logs / CSV sent to the PC running log_server.py (optional)     pclog.cpp
+//   - WiFi (re)connection, restart without network, diagnostics      wifi_guard.cpp
 //
 // Tasks: loop() (core 1) = web server, HX711 reads.
-//        core 0 = "reply" (seqs.reply every 0.5 s), "state" (every 10 s), "net" (ntfy + PC).
+//        core 0 = "reply" (seqs.reply every 0.5 s), "state" (every 10 s), "net" (ntfy + PC),
+//                 "wifi" (WiFi guard).
 #include <Arduino.h>
-#include <ESPmDNS.h>
 #include <WiFi.h>
 
 #include "cells.h"
@@ -19,11 +20,9 @@
 #include "spool.h"
 #include "util.h"
 #include "web.h"
+#include "wifi_guard.h"
 
 namespace {
-
-bool ipPrinted = false;
-bool mdnsStarted = false;
 
 // Sends queued notifications and PC logs. First, once the clock is set, reloads the last
 // RATE_WINDOW of load-cell readings from the PC so a reboot doesn't reset the live rate.
@@ -56,10 +55,7 @@ void setup() {
   ntfyBegin();
   pclogBegin();
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifiGuardBegin();  // WiFi, mDNS and reconnection (wifi_guard.cpp)
   configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov");
 
   webBegin();
@@ -71,20 +67,5 @@ void setup() {
 void loop() {
   webLoop();
   cellsLoop();
-
-  // Print the IP once connected (and again after a reconnect)
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!ipPrinted) {
-      Serial.print("[wifi] connected, dashboard at http://");
-      Serial.print(WiFi.localIP());
-      Serial.printf("/  (or http://%s.local/), raw data at /data\n", HOSTNAME);
-      ipPrinted = true;
-      if (!mdnsStarted && MDNS.begin(HOSTNAME)) {
-        MDNS.addService("http", "tcp", 80);
-        mdnsStarted = true;
-      }
-    }
-  } else {
-    ipPrinted = false;
-  }
+  if (wifiGuardTakeWebRestart()) webRestart();
 }

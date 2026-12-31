@@ -11,6 +11,7 @@
 #include "printer.h"
 #include "spool.h"
 #include "util.h"
+#include "wifi_guard.h"
 
 namespace {
 
@@ -106,7 +107,7 @@ struct {
   int code = 0;  // 0 = OK so far
   String error;
 } ota;
-uint32_t rebootAt = 0;  // millis() of the pending restart after a good update, 0 = none
+volatile uint32_t rebootAt = 0;  // millis() of the pending restart after a good update, 0 = none
 
 void otaFail(int code, const String& error) {
   if (ota.code) return;  // keep the first error
@@ -172,6 +173,7 @@ void webBegin() {
   });
   server.on("/update", HTTP_GET, [] { server.send_P(200, "text/html", UPDATE_HTML); });
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+  server.on("/api/wifi", HTTP_GET, [] { sendJson(200, wifiGuardJson()); });
   server.onNotFound([] { server.send(404, "text/plain", "not found"); });
   server.begin();
 }
@@ -180,3 +182,11 @@ void webLoop() {
   server.handleClient();
   if (rebootAt && (int32_t)(millis() - rebootAt) >= 0) ESP.restart();
 }
+
+void webRestart() {
+  server.stop();
+  server.begin();
+  Serial.println("[web] server restarted");
+}
+
+bool otaBusy() { return Update.isRunning() || rebootAt; }

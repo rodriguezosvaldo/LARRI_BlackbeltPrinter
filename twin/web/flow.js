@@ -58,7 +58,8 @@ for (const p of [2, 1]) {
     "Printer control board. Only answers requests (its ESP32; the Twin only for the G-code); never sends data on its own.");
   addNode(esp, mx(200), 400, "esp", "var(--accent)", `ESP32 · Printer ${p}`, `bb-p${p}.local`,
     `Monitors its printer: polls the Duet, reads the load cells, sends alerts and logs. Works
-     without the PC. Dashboard: <b>bb-p${p}.local</b>.`);
+     without the PC. Dashboard: <b>bb-p${p}.local</b>. Reconnects its WiFi by itself (checks the
+     router / Duet every 15 s, restarts after 5 min without network); outages at <b>/api/wifi</b>.`);
   addNode(cells, mx(200), 585, "spool", "var(--c-weight)", "Load cells", "2 spool scales",
     "Scales under the 2 spools, wired to the ESP32. Used for filament left and usage rate.");
 
@@ -180,7 +181,7 @@ const STORIES = [
     { text: "Twin uses that history for future estimates of the same part.", flows: ["files-twin"] },
   ] },
   { title: "ESP32 restarts", steps: [
-    { text: "On boot, ESP32 requests the last 2 h of spool weights.", flows: ["p1-esp-boot"] },
+    { text: "On boot, ESP32 requests the last 2 h of spool weights. Job-log lines saved before a restart without network are sent now.", flows: ["p1-esp-boot", "p1-esp-log"] },
     { text: "Time left is available immediately; new readings continue.", flows: ["p1-cells-esp"] },
     { text: "Duet polling resumes.", flows: ["p1-esp-model"] },
   ] },

@@ -80,6 +80,24 @@ constexpr const char* DEF_NOTE[2] = {
 // Louisville, KY (US Eastern with DST)
 #define TIMEZONE "EST5EDT,M3.2.0,M11.1.0"
 
+// ============================ WiFi guard (wifi_guard.cpp) ============================
+// The only code that (re)connects the WiFi (the library's auto-reconnect is off).
+const unsigned long WIFI_RETRY_MS = 20000;            // start a new attempt this long after the last one
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;  // an attempt without an IP by then has failed
+const int WIFI_RADIO_CYCLE_FAILS = 3;                 // failed attempts in a row -> radio off / on
+// "Connected without a network": the link is up but no TCP connection to the gateway (port 80) or
+// to the printer could be opened for this long (an answer that refuses the port counts as reachable).
+const unsigned long WIFI_PROBE_MS = 15000;            // probe period while connected
+const unsigned long WIFI_PROBE_TIMEOUT_MS = 3000;     // per TCP connect
+const unsigned long WIFI_NO_NET_MS = 60000;
+// ESP.restart() after this long without the network; after a restart that didn't bring it back,
+// WIFI_RESTART_BACKOFF_MS between restarts, until it has been up for WIFI_STABLE_MS (kept in NVS).
+// Not during a calibration or a firmware update: the restart waits for them.
+const unsigned long WIFI_RESTART_MS = 5UL * 60 * 1000;
+const unsigned long WIFI_RESTART_BACKOFF_MS = 30UL * 60 * 1000;
+const unsigned long WIFI_STABLE_MS = 10UL * 60 * 1000;
+const int WIFI_DIAG_MAX = 20;                         // outages kept in NVS (GET /api/wifi)
+
 // ============================ Load cells ============================
 const unsigned long READ_INTERVAL_MS = 2000;  // HX711 read period
 

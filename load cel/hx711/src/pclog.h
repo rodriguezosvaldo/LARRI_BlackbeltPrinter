@@ -20,6 +20,12 @@ void pclogCells(uint32_t t, long c1, long c2);
 
 void pclogProcess();  // network task: send what's pending
 
+// Before a restart without network (WiFi guard): the pending job-log lines, print-time history
+// rows and the last jobs-database record of each job go to NVS (at most PCLOG_NVS_MAX bytes,
+// oldest dropped); pclogBegin() queues them again at boot. Replies and load-cell rows are not
+// kept. Returns the number of events saved.
+int pclogSavePending();
+
 // Reloads the last RATE_WINDOW of readings from the PC into the spool history.
 // Returns the number of rows loaded, or -1 if the PC could not be reached.
 int pclogLoadHistory();
