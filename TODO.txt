@@ -1,3 +1,4 @@
-- Flash both ESP32s (P1 and P2) to apply the WiFi guard (wifi_guard.cpp: forced reconnection,
-  restart without network, /api/wifi diagnostics, pending PC logs saved before that restart).
-  Not flashed yet: the printers were printing. Then run the hotspot test plan.
+- WiFi guard (flashed on P1 and P2 on 2026-12-31): run the hotspot test plan (drops, radio cycle,
+  restart after 5 min / 30 min backoff, boot without WiFi), and after the next real outage check
+  /api/wifi on both ESP32s for its cause. P1 has one bogus 0 s "at_boot" outage from the first
+  flash (before a199e31), ignore it.
